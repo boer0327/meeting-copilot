@@ -275,6 +275,7 @@ struct CopilotView: View {
     var session: MeetingSession
     @Environment(\.textSize) private var textSize
     @State private var draft = ""
+    @State private var showingContext = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -283,6 +284,18 @@ struct CopilotView: View {
                 Text(session.settings.providerSummary)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
+                Button {
+                    showingContext.toggle()
+                } label: {
+                    Label(contextButtonTitle, systemImage: session.context.hasContext ? "doc.text.fill" : "doc.text")
+                        .labelStyle(.titleAndIcon)
+                }
+                .controlSize(.small)
+                .tint(session.context.hasContext ? .accentColor : nil)
+                .help("Company background, meeting topic, and PDF/text documents")
+                .popover(isPresented: $showingContext, arrowEdge: .bottom) {
+                    ContextPopover(session: session, context: session.context)
+                }
                 if session.assistantBusy { ProgressView().controlSize(.small) }
                 Button {
                     session.refreshAssistant()
@@ -333,6 +346,12 @@ struct CopilotView: View {
             .padding(12)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var contextButtonTitle: String {
+        let count = session.context.activeDocumentCount
+        if count > 0 { return "Context (\(count))" }
+        return session.context.hasContext ? "Context •" : "Context"
     }
 
     private func send() {

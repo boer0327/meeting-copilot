@@ -27,8 +27,10 @@ final class MeetingSession {
     private(set) var question = ""
     private(set) var answer = ""
     private(set) var answerBusy = false
+    private(set) var distillBusy = false
 
     let settings: AppSettings
+    let context: ContextStore
 
     @ObservationIgnored private var tap: SystemAudioTap?
     @ObservationIgnored private var mic: MicrophoneSource?
@@ -41,6 +43,7 @@ final class MeetingSession {
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var askTask: Task<Void, Never>?
+    @ObservationIgnored private var distillTask: Task<Void, Never>?
     @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
 
     /// The transcript as append-only content blocks, so each copilot request reuses the cached prefix.
@@ -49,9 +52,11 @@ final class MeetingSession {
     @ObservationIgnored private var assistantDirty = false
     @ObservationIgnored private var lastAssistantRun = Date.distantPast
     @ObservationIgnored private var assistantDraft = ""
+    @ObservationIgnored private var distillDraft = ""
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, context: ContextStore? = nil) {
         self.settings = settings
+        self.context = context ?? ContextStore()
     }
 
     // MARK: Start / stop
@@ -236,7 +241,8 @@ final class MeetingSession {
             system: Prompts.translationSystem(
                 target: settings.readerLanguage.name,
                 notes: settings.meetingNotes,
-                glossary: settings.glossary),
+                glossary: settings.glossary,
+                context: context.compactTranslationContext()),
             blocks: [Prompts.translationUser(current: current, earlier: earlier)],
             cacheBreakpoint: nil, effort: "low", maxTokens: 2048)
 
@@ -331,8 +337,70 @@ final class MeetingSession {
             system: Prompts.assistantSystem(
                 readerLanguage: settings.readerLanguage.name,
                 spokenLanguage: spokenLocale.englishName,
-                notes: settings.meetingNotes),
-            blocks: blocks, cacheBreakpoint: breakpoint, effort: "medium", maxTokens: 4096)
+                notes: settings.meetingNotes,
+                context: context.promptContext()),
+            blocks: blocks,
+            cacheBreakpoint: breakpoint,
+            cacheSystem: context.hasContext || !transcriptBlocks.isEmpty,
+            effort: "medium",
+            maxTokens: 4096)
+    }
+
+    /// Distills the active pack's company background, topic, and enabled documents into a compact brief + glossary.
+    func distillContext() {
+        guard !distillBusy else { return }
+        let docs = context.rawDocumentsForDistillation()
+        let company = context.companyBackground
+        let topic = context.activePack.topic
+        guard !docs.isEmpty || !company.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+
+        let targetPackID = context.activePack.id
+        let spokenName = Locale(identifier: settings.spokenLocaleID).englishName
+        let client = settings.client
+        let request = LLMRequest(
+            model: settings.activeAssistantModel,
+            system: Prompts.distillSystem(
+                readerLanguage: settings.readerLanguage.name,
+                spokenLanguage: spokenName),
+            blocks: [Prompts.distillUser(company: company, topic: topic, documents: docs)],
+            cacheBreakpoint: nil,
+            effort: "low",
+            maxTokens: 2048)
+
+        distillBusy = true
+        distillDraft = ""
+        distillTask?.cancel()
+        distillTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await client.stream(request) { text in
+                    await MainActor.run { self?.distillDraft += text }
+                }
+                guard let self, !Task.isCancelled else { return }
+                if result.refused {
+                    self.errorMessage = "The provider declined to distill the context documents."
+                } else {
+                    let parsed = ContextStore.parseDistillOutput(self.distillDraft)
+                    if let idx = self.context.packs.firstIndex(where: { $0.id == targetPackID }) {
+                        self.context.packs[idx].distilledBrief = parsed.brief
+                        self.context.packs[idx].useDistilledBrief = !parsed.brief.isEmpty
+                    }
+                    if !parsed.glossary.isEmpty {
+                        self.settings.glossary = ContextStore.mergeGlossary(
+                            existing: self.settings.glossary, additions: parsed.glossary)
+                    }
+                }
+            } catch {
+                if !(self?.isCancellation(error) ?? false) {
+                    self?.errorMessage = error.localizedDescription
+                }
+            }
+            if !Task.isCancelled {
+                self?.distillBusy = false
+                self?.distillTask = nil
+            }
+        }
     }
 
     func refreshAssistant() {

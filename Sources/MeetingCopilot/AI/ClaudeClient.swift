@@ -22,11 +22,16 @@ struct ClaudeClient: LLMClient {
             // Cache the transcript so far; the next request extends this prefix.
             content[breakpoint]["cache_control"] = ["type": "ephemeral"]
         }
+        var systemBlock: [String: Any] = ["type": "text", "text": request.system]
+        if request.cacheSystem || request.cacheBreakpoint != nil {
+            // Cache heavy context documents + system instructions alongside the transcript prefix.
+            systemBlock["cache_control"] = ["type": "ephemeral"]
+        }
         var body: [String: Any] = [
             "model": request.model,
             "max_tokens": request.maxTokens,
             "stream": true,
-            "system": [["type": "text", "text": request.system]],
+            "system": [systemBlock],
             "messages": [["role": "user", "content": content]],
             "output_config": ["effort": request.effort],
         ]

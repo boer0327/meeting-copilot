@@ -6,6 +6,7 @@ This PR addresses the high-impact quick-win gaps identified in the project revie
 
 - Faster, more consistent translations (default model, glossary, prior-translation context)
 - Screen-share hiding for the window
+- Meeting context documents & topic packs (PDF/Markdown/TXT) in the Copilot header, with one-click brief & glossary distillation and system prompt caching
 - Reliability fixes: task cancellation, flush ordering, auto-scroll pause, retry on failed translations
 - OpenAI-compatible client fixes (`max_tokens`, API-key validation)
 
@@ -20,6 +21,14 @@ This PR addresses the high-impact quick-win gaps identified in the project revie
   - The last 6 earlier segments' **original text + translation** (previously only original text), so terminology stays consistent across sentences.
 - **Translate scope** option (`Them only` / `Them and Me`), in Settings › Translation. When `Them only` is selected, "Me" segments are not translated.
 - **Retry button** on failed translation segments (`retryTranslation`).
+
+### Meeting context from documents
+
+- Added `ContextStore`, `ContextPack`, and `ContextDocument` in `Model/MeetingContext.swift` (persisted to `~/Library/Application Support/MeetingCopilot/context.json`).
+- Supports shared **Company background**, switchable **Meeting topic packs**, and attaching **PDF** (via `PDFKit`), **Markdown**, and **TXT** files via file picker or drag-and-drop.
+- Added a **Context** popover button in the Copilot panel header (`Views/ContextPopover.swift`), with token estimate and per-document enable/disable toggles.
+- Added one-click **Distill Brief & Glossary**, which summarizes enabled documents into an editable brief and merges extracted `source = target` terminology into the translation glossary.
+- Added `cacheSystem` in `LLMRequest` / `ClaudeClient` so static context documents and system instructions are prompt-cached alongside the transcript prefix.
 
 ### Screen-share hiding
 
@@ -45,12 +54,16 @@ This PR addresses the high-impact quick-win gaps identified in the project revie
 | File | Change |
 |---|---|
 | `Model/AppSettings.swift` | New settings (`glossary`, `translateScope`, `hideDuringScreenShare`), Haiku default, cloud-endpoint key check |
+| `Model/MeetingContext.swift` | New `ContextStore`, `ContextPack`, `ContextDocument` with `PDFKit` + text extraction and persistence |
 | `Model/Models.swift` | New `TranslateScope` enum |
-| `Model/MeetingSession.swift` | Task tracking/cancellation, retry, flush order, scope filter, provider-neutral refusal text |
-| `AI/Prompts.swift` | Glossary + notes + prior translations in translation prompts |
+| `Model/MeetingSession.swift` | Task tracking/cancellation, retry, flush order, scope filter, context wiring, `distillContext()`, provider-neutral refusal text |
+| `AI/LLMClient.swift` | `cacheSystem` flag on `LLMRequest` |
+| `AI/ClaudeClient.swift` | Ephemeral `cache_control` on `system` block when caching context/transcript |
+| `AI/Prompts.swift` | Glossary + notes + prior translations in translation prompts; context-grounded copilot & distillation prompts |
 | `AI/OpenAICompatibleClient.swift` | `max_tokens` / `max_completion_tokens` in request body |
 | `Speech/LiveTranscriber.swift` | `.error` event instead of silent catch |
-| `Views/ContentView.swift` | `syncScreenShareHiding`, auto-scroll pause, retry button |
+| `Views/ContextPopover.swift` | New Copilot header popover for company background, topic packs, PDF/text drop & picker, and distillation |
+| `Views/ContentView.swift` | `syncScreenShareHiding`, auto-scroll pause, retry button, Copilot header Context button |
 | `Views/SettingsView.swift` | Translation section (glossary, scope picker), hide-during-share toggle |
 
 ## Testing

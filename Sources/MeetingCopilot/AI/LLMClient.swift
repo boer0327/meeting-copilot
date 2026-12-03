@@ -8,6 +8,8 @@ struct LLMRequest: Sendable {
     var blocks: [String]
     /// Index of the last block of the stable, append-only prefix (the transcript so far).
     var cacheBreakpoint: Int?
+    /// Whether to cache the `system` prompt (used when large context docs or running transcripts are attached).
+    var cacheSystem: Bool = false
     /// Reasoning effort ("low", "medium"…). Used by Claude only; other providers keep their own default.
     var effort: String
     var maxTokens: Int

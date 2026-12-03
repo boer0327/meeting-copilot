@@ -1,7 +1,7 @@
 import Foundation
 
 enum Prompts {
-    static func translationSystem(target: String, notes: String = "", glossary: String = "") -> String {
+    static func translationSystem(target: String, notes: String = "", glossary: String = "", context: String = "") -> String {
         var prompt = """
         You are a live interpreter for a video meeting. You receive one utterance at a time, transcribed by \
         on-device speech recognition, so it may contain recognition errors, missing punctuation, or be a fragment \
@@ -22,6 +22,10 @@ enum Prompts {
         if !trimmedGlossary.isEmpty {
             prompt += "\n\nGlossary — keep these terms consistent (one term per line, format: source = target):\n<glossary>\n\(trimmedGlossary)\n</glossary>"
         }
+        let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedContext.isEmpty {
+            prompt += "\n\nCompany and meeting context for accurate terminology:\n<context>\n\(trimmedContext)\n</context>"
+        }
         return prompt
     }
 
@@ -41,7 +45,7 @@ enum Prompts {
         return text
     }
 
-    static func assistantSystem(readerLanguage: String, spokenLanguage: String, notes: String) -> String {
+    static func assistantSystem(readerLanguage: String, spokenLanguage: String, notes: String, context: String = "") -> String {
         var prompt = """
         You are a real-time meeting copilot sitting beside the user during a live call. You see the running \
         transcript, produced by on-device speech recognition (expect some recognition errors). "Me" is the user, \
@@ -50,7 +54,9 @@ enum Prompts {
 
         Your job is to help the user take part well right now: understand what was just said, reply well, and not \
         miss anything important. Focus on the most recent part of the conversation. The user glances at your \
-        answer mid-call, so it must be readable in about 15 seconds.
+        answer mid-call, so it must be readable in about 15 seconds. Ground your replies, questions, and notes \
+        in the company background, meeting topic, and reference documents provided below whenever relevant, and \
+        flag if anything said conflicts with those documents.
 
         Write in \(readerLanguage). When you suggest something the user could say out loud, write it in the \
         language the meeting is being held in (\(spokenLanguage)), followed by a \(readerLanguage) translation in \
@@ -65,11 +71,44 @@ enum Prompts {
 
         Use plain text with only those bold labels: no headings, tables, or other markdown.
         """
+        let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedContext.isEmpty {
+            prompt += "\n\nReference context for this meeting:\n\(trimmedContext)"
+        }
         let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             prompt += "\n\nBackground the user gave about this meeting and their role:\n<background>\n\(trimmed)\n</background>"
         }
         return prompt
+    }
+
+    static func distillSystem(readerLanguage: String, spokenLanguage: String) -> String {
+        """
+        You prepare concise meeting briefings and terminology glossaries from reference documents.
+        Output strictly two XML-tagged sections and nothing else:
+
+        <brief>
+        Write a dense, scannable briefing in \(readerLanguage) (under 400 words) covering:
+        - Company/product facts, constraints, pricing/metrics, and key differentiators
+        - Meeting goals, key talking points, and likely questions or risks
+        Use short bullet points starting with "• ".
+        </brief>
+
+        <glossary>
+        List up to 25 domain-specific terms, product names, acronyms, or proper nouns from the documents \
+        in the format: \(spokenLanguage) term = \(readerLanguage) translation (one per line, no bullets).
+        </glossary>
+        """
+    }
+
+    static func distillUser(company: String, topic: String, documents: String) -> String {
+        var parts: [String] = []
+        let c = company.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !c.isEmpty { parts.append("<company_background>\n\(c)\n</company_background>") }
+        let t = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { parts.append("<meeting_topic>\n\(t)\n</meeting_topic>") }
+        if !documents.isEmpty { parts.append("<documents>\n\(documents)\n</documents>") }
+        return parts.joined(separator: "\n\n")
     }
 
     static let assistantRefresh = """
