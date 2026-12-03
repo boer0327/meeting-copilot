@@ -1,0 +1,339 @@
+import Speech
+import SwiftUI
+
+extension EnvironmentValues {
+    /// Point size for the transcript and copilot text (Settings › Text size, ⌘+ / ⌘−).
+    @Entry var textSize: CGFloat = 18
+}
+
+struct ContentView: View {
+    @Bindable var session: MeetingSession
+    @Bindable var settings: AppSettings
+    @State private var spokenLocales: [Locale] = []
+
+    var body: some View {
+        VStack(spacing: 0) {
+            controls
+            if let error = session.errorMessage {
+                ErrorBanner(message: error) { session.errorMessage = nil }
+            }
+            Divider()
+            HSplitView {
+                TranscriptView(session: session)
+                    .frame(minWidth: 360, idealWidth: 560)
+                CopilotView(session: session)
+                    .frame(minWidth: 300, idealWidth: 380)
+            }
+            .environment(\.textSize, settings.textSize)
+        }
+        .frame(minWidth: 760, minHeight: 480)
+        .task { await loadLocales() }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 14) {
+            Button {
+                Task { session.isRunning ? await session.stop() : await session.start() }
+            } label: {
+                Label(session.isRunning ? "Stop" : "Start", systemImage: session.isRunning ? "stop.fill" : "record.circle")
+                    .frame(minWidth: 64)
+            }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+            .tint(session.isRunning ? .red : .accentColor)
+            .disabled(session.isStarting)
+            .keyboardShortcut("r", modifiers: [.command])
+
+            Picker("Listen to", selection: $settings.meetingAppBundleID) {
+                Text("All system audio").tag("")
+                Divider()
+                ForEach(MeetingApp.installed) { app in Text(app.name).tag(app.bundleID) }
+            }
+            .frame(maxWidth: 220)
+            .disabled(session.isRunning)
+
+            Picker("Spoken", selection: $settings.spokenLocaleID) {
+                if spokenLocales.isEmpty { Text(Locale(identifier: settings.spokenLocaleID).displayName).tag(settings.spokenLocaleID) }
+                ForEach(spokenLocales, id: \.self) { locale in
+                    Text(locale.displayName).tag(locale.identifier(.bcp47))
+                }
+            }
+            .frame(maxWidth: 240)
+            .disabled(session.isRunning)
+
+            Picker("My language", selection: $settings.readerLanguageCode) {
+                ForEach(ReaderLanguage.all) { language in Text(language.name).tag(language.code) }
+            }
+            .frame(maxWidth: 230)
+
+            Toggle("Translate", isOn: $settings.translateEnabled)
+            Toggle("Mic", isOn: $settings.micEnabled).disabled(session.isRunning)
+
+            ControlGroup {
+                Button { settings.adjustTextSize(by: -2) } label: { Image(systemName: "textformat.size.smaller") }
+                    .help("Smaller text (⌘−)")
+                    .disabled(settings.textSize <= AppSettings.textSizes.lowerBound)
+                Button { settings.adjustTextSize(by: 2) } label: { Image(systemName: "textformat.size.larger") }
+                    .help("Bigger text (⌘+)")
+                    .disabled(settings.textSize >= AppSettings.textSizes.upperBound)
+            }
+            .fixedSize()
+
+            Spacer(minLength: 0)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 10) {
+                    LevelBar(label: "Them", level: session.themLevel)
+                    LevelBar(label: "Me", level: session.meLevel)
+                }
+                Text(session.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func loadLocales() async {
+        let locales = await SpeechTranscriber.supportedLocales
+        spokenLocales = locales.sorted { $0.displayName < $1.displayName }
+        // Snap the saved choice to an identifier the picker actually lists.
+        let current = Locale(identifier: settings.spokenLocaleID)
+        if !locales.contains(where: { $0.identifier(.bcp47) == settings.spokenLocaleID }),
+           let match = await SpeechTranscriber.supportedLocale(equivalentTo: current) {
+            settings.spokenLocaleID = match.identifier(.bcp47)
+        }
+    }
+}
+
+private struct LevelBar: View {
+    var label: String
+    var level: Float
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.quaternary)
+                    Capsule().fill(level > 0.85 ? .orange : .green)
+                        .frame(width: geo.size.width * CGFloat(level))
+                }
+            }
+            .frame(width: 54, height: 6)
+        }
+    }
+}
+
+private struct ErrorBanner: View {
+    var message: String
+    var dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(message).font(.callout).textSelection(.enabled)
+            Spacer()
+            Button("Dismiss", action: dismiss).buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.orange.opacity(0.12))
+    }
+}
+
+// MARK: - Transcript
+
+struct TranscriptView: View {
+    var session: MeetingSession
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: textSize * 0.8) {
+                    if session.segments.isEmpty && session.volatileThem.isEmpty && session.volatileMe.isEmpty {
+                        EmptyTranscript(isRunning: session.isRunning)
+                    }
+                    ForEach(session.segments) { segment in
+                        SegmentRow(segment: segment)
+                    }
+                    if !session.volatileThem.isEmpty {
+                        VolatileRow(speaker: .them, text: session.volatileThem)
+                    }
+                    if !session.volatileMe.isEmpty {
+                        VolatileRow(speaker: .me, text: session.volatileMe)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .font(.system(size: textSize))
+                .padding(16)
+            }
+            .onChange(of: session.segments.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: session.volatileThem) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: session.segments.last?.translation) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: textSize) { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+private struct EmptyTranscript: View {
+    var isRunning: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(isRunning ? "Listening…" : "Join your call, then press Start (⌘R).")
+                .fontWeight(.semibold)
+            Text("Everything the meeting app plays is transcribed as “Them”; your microphone as “Me”. "
+                 + "Speech recognition runs on this Mac. Each finished sentence is translated by your AI provider, "
+                 + "and the copilot on the right suggests what to say.")
+                .foregroundStyle(.secondary)
+        }
+        .padding(.top, 40)
+    }
+}
+
+/// Width of the speaker/time column, scaled with the text.
+private func speakerColumnWidth(_ textSize: CGFloat) -> CGFloat { max(58, textSize * 3.6) }
+
+private struct SpeakerTag: View {
+    var speaker: Speaker
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        Text(speaker.label)
+            .font(.system(size: max(10, textSize * 0.7), weight: .semibold))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(speaker == .me ? Color.blue.opacity(0.18) : Color.purple.opacity(0.18), in: Capsule())
+            .foregroundStyle(speaker == .me ? .blue : .purple)
+    }
+}
+
+private struct SegmentRow: View {
+    var segment: Segment
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                SpeakerTag(speaker: segment.speaker)
+                Text(segment.time, format: .dateTime.hour().minute().second())
+                    .font(.system(size: max(9, textSize * 0.6))).foregroundStyle(.tertiary)
+            }
+            .frame(width: speakerColumnWidth(textSize), alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(segment.text).textSelection(.enabled)
+                switch segment.translationState {
+                case .none:
+                    EmptyView()
+                case .pending where segment.translation.isEmpty:
+                    ProgressView().controlSize(.mini)
+                case .failed:
+                    Text("Translation failed").foregroundStyle(.red)
+                default:
+                    Text(segment.translation)
+                        .foregroundStyle(Color.accentColor)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+}
+
+private struct VolatileRow: View {
+    var speaker: Speaker
+    var text: String
+    @Environment(\.textSize) private var textSize
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            SpeakerTag(speaker: speaker).frame(width: speakerColumnWidth(textSize), alignment: .leading)
+            Text(text).foregroundStyle(.secondary).italic()
+        }
+    }
+}
+
+// MARK: - Copilot
+
+struct CopilotView: View {
+    var session: MeetingSession
+    @Environment(\.textSize) private var textSize
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("AI copilot", systemImage: "sparkles").font(.headline)
+                Text(session.settings.providerSummary)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                if session.assistantBusy { ProgressView().controlSize(.small) }
+                Button {
+                    session.refreshAssistant()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Refresh now (⌘⇧R)")
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(session.assistantBusy || session.segments.isEmpty)
+            }
+            .padding(12)
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: textSize * 0.8) {
+                    if session.assistantText.isEmpty {
+                        Text("Suggestions appear here a few seconds after people start talking, and refresh as the conversation moves on.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        RichText(session.assistantText)
+                        if let updated = session.assistantUpdated {
+                            Text("Updated \(updated, format: .dateTime.hour().minute().second())")
+                                .font(.system(size: max(9, textSize * 0.6))).foregroundStyle(.tertiary)
+                        }
+                    }
+                    if !session.question.isEmpty {
+                        Divider()
+                        Text("You asked: \(session.question)").fontWeight(.semibold)
+                        if session.answer.isEmpty && session.answerBusy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            RichText(session.answer)
+                        }
+                    }
+                }
+                .font(.system(size: textSize))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            }
+
+            Divider()
+            HStack {
+                TextField("Ask the copilot privately…", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(send)
+                Button("Ask", action: send).disabled(draft.isEmpty || session.answerBusy)
+            }
+            .padding(12)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func send() {
+        session.ask(draft)
+        draft = ""
+    }
+}
+
+/// Renders Claude's **bold** labels and line breaks.
+private struct RichText: View {
+    var text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        let attributed = (try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        Text(attributed).textSelection(.enabled).lineSpacing(3)
+    }
+}

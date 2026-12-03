@@ -1,0 +1,360 @@
+import AppKit
+import Foundation
+import Observation
+
+/// One live meeting: captures audio, transcribes it on-device, translates each finished phrase with Claude,
+/// and keeps the copilot panel up to date.
+@MainActor
+@Observable
+final class MeetingSession {
+    // Transcript
+    private(set) var segments: [Segment] = []
+    private(set) var volatileThem = ""
+    private(set) var volatileMe = ""
+
+    // State
+    private(set) var isRunning = false
+    private(set) var isStarting = false
+    private(set) var status = "Ready"
+    var errorMessage: String?
+    private(set) var themLevel: Float = 0
+    private(set) var meLevel: Float = 0
+
+    // Copilot
+    private(set) var assistantText = ""
+    private(set) var assistantBusy = false
+    private(set) var assistantUpdated: Date?
+    private(set) var question = ""
+    private(set) var answer = ""
+    private(set) var answerBusy = false
+
+    let settings: AppSettings
+
+    @ObservationIgnored private var tap: SystemAudioTap?
+    @ObservationIgnored private var mic: MicrophoneSource?
+    @ObservationIgnored private var themTranscriber: LiveTranscriber?
+    @ObservationIgnored private var meTranscriber: LiveTranscriber?
+    @ObservationIgnored private let themMeter = LevelMeter()
+    @ObservationIgnored private let meMeter = LevelMeter()
+    @ObservationIgnored private var loops: [Task<Void, Never>] = []
+    @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
+
+    /// The transcript as append-only content blocks, so each copilot request reuses the cached prefix.
+    @ObservationIgnored private var transcriptBlocks: [String] = []
+    @ObservationIgnored private var committedSegments = 0
+    @ObservationIgnored private var assistantDirty = false
+    @ObservationIgnored private var lastAssistantRun = Date.distantPast
+    @ObservationIgnored private var assistantDraft = ""
+
+    init(settings: AppSettings) {
+        self.settings = settings
+    }
+
+    // MARK: Start / stop
+
+    func start() async {
+        guard !isRunning, !isStarting else { return }
+        isStarting = true
+        errorMessage = nil
+        defer { isStarting = false }
+
+        if let problem = settings.setupProblem {
+            errorMessage = problem + " Transcription still works without it."
+        }
+        do {
+            status = "Preparing on-device speech model…"
+            spokenLocale = try await LiveTranscriber.ensureModel(
+                for: Locale(identifier: settings.spokenLocaleID)
+            ) { fraction in
+                Task { @MainActor [weak self] in
+                    self?.status = "Downloading speech model… \(Int(fraction * 100))%"
+                }
+            }
+
+            // Them: the call's audio.
+            let them = try await LiveTranscriber.start(locale: spokenLocale)
+            themTranscriber = them
+            consume(them.events, from: .them)
+            let tap = SystemAudioTap(app: settings.meetingApp)
+            let themMeter = themMeter
+            try tap.start { buffer in
+                themMeter.measure(buffer)
+                them.append(buffer)
+            }
+            self.tap = tap
+
+            // Me: the microphone.
+            if settings.micEnabled {
+                if await MicrophoneSource.requestAccess() {
+                    let me = try await LiveTranscriber.start(locale: spokenLocale)
+                    meTranscriber = me
+                    consume(me.events, from: .me)
+                    let mic = MicrophoneSource()
+                    let meMeter = meMeter
+                    try mic.start { buffer in
+                        meMeter.measure(buffer)
+                        me.append(buffer)
+                    }
+                    self.mic = mic
+                } else {
+                    errorMessage = "Microphone access is off, so only the other side is transcribed. "
+                        + "Allow it in System Settings › Privacy & Security › Microphone."
+                }
+            }
+
+            isRunning = true
+            let source = settings.meetingApp?.name ?? "all system audio"
+            status = "Listening to \(source) · \(spokenLocale.displayName)"
+            startLoops()
+        } catch {
+            errorMessage = error.localizedDescription
+            await stopCapture()
+            status = "Ready"
+        }
+    }
+
+    func stop() async {
+        guard isRunning else { return }
+        status = "Finishing…"
+        await stopCapture()
+        status = "Stopped"
+    }
+
+    private func stopCapture() async {
+        loops.forEach { $0.cancel() }
+        loops = []
+        tap?.stop()
+        mic?.stop()
+        tap = nil
+        mic = nil
+        // Flush the last phrases still being recognized.
+        await themTranscriber?.finish()
+        await meTranscriber?.finish()
+        themTranscriber = nil
+        meTranscriber = nil
+        volatileThem = ""
+        volatileMe = ""
+        themLevel = 0
+        meLevel = 0
+        isRunning = false
+    }
+
+    func clear() {
+        segments = []
+        transcriptBlocks = []
+        committedSegments = 0
+        assistantText = ""
+        assistantUpdated = nil
+        question = ""
+        answer = ""
+        assistantDirty = false
+    }
+
+    // MARK: Transcription
+
+    private func consume(_ events: AsyncStream<LiveTranscriber.Event>, from speaker: Speaker) {
+        loops.append(Task { @MainActor [weak self] in
+            for await event in events {
+                guard let self else { return }
+                switch event {
+                case .volatile(let text):
+                    if speaker == .them { volatileThem = text } else { volatileMe = text }
+                case .final(let text):
+                    finished(text, from: speaker)
+                }
+            }
+        })
+    }
+
+    private func finished(_ text: String, from speaker: Speaker) {
+        // Without headphones the mic hears the call too: drop "Me" phrases that repeat what "Them" just said.
+        if speaker == .me, isEcho(text) { return }
+        var segment = Segment(speaker: speaker, text: text, time: Date())
+        if settings.translateEnabled { segment.translationState = .pending }
+        segments.append(segment)
+        assistantDirty = true
+        if settings.translateEnabled { translate(segment.id) }
+    }
+
+    private func isEcho(_ text: String) -> Bool {
+        guard tap != nil else { return false }
+        let mine = Self.words(text)
+        guard !mine.isEmpty else { return true }
+        let cutoff = Date().addingTimeInterval(-20)
+        let recentThem = segments.reversed().prefix(while: { $0.time > cutoff })
+            .filter { $0.speaker == .them }.map(\.text) + [volatileThem]
+        let theirs = Set(recentThem.flatMap(Self.words))
+        let overlap = Double(mine.filter(theirs.contains).count) / Double(mine.count)
+        return overlap >= 0.6
+    }
+
+    private static func words(_ text: String) -> [String] {
+        // Splits on spaces and punctuation; CJK text without spaces falls back to characters.
+        let lowered = text.lowercased()
+        let tokens = lowered.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        if tokens.count <= 1, lowered.count > 4 { return lowered.filter { $0.isLetter }.map { String($0) } }
+        return tokens
+    }
+
+    // MARK: Translation
+
+    private func translate(_ id: UUID) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        let current = segments[index]
+        let earlier = Array(segments[max(0, index - 6)..<index])
+        let client = settings.client
+        let request = LLMRequest(
+            model: settings.activeTranslationModel,
+            system: Prompts.translationSystem(target: settings.readerLanguage.name),
+            blocks: [Prompts.translationUser(current: current, earlier: earlier)],
+            cacheBreakpoint: nil, effort: "low", maxTokens: 2048)
+
+        Task { @MainActor [weak self] in
+            do {
+                let result = try await client.stream(request) { text in
+                    await MainActor.run { self?.appendTranslation(text, to: id) }
+                }
+                self?.finishTranslation(id, refused: result.refused)
+            } catch {
+                self?.failTranslation(id, error)
+            }
+        }
+    }
+
+    private func appendTranslation(_ text: String, to id: UUID) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        segments[index].translation += text
+    }
+
+    private func finishTranslation(_ id: UUID, refused: Bool) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        segments[index].translation = segments[index].translation.trimmingCharacters(in: .whitespacesAndNewlines)
+        if refused { segments[index].translation = "(translation unavailable)" }
+        segments[index].translationState = .done
+    }
+
+    private func failTranslation(_ id: UUID, _ error: Error) {
+        if let index = segments.firstIndex(where: { $0.id == id }) {
+            segments[index].translationState = .failed
+        }
+        errorMessage = error.localizedDescription
+    }
+
+    // MARK: Copilot
+
+    private func startLoops() {
+        loops.append(Task { @MainActor [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self else { return }
+                themMeter.decay()
+                meMeter.decay()
+                themLevel = themMeter.level
+                meLevel = meMeter.level
+                tick += 1
+                if tick % 10 == 0, settings.assistantAuto, assistantDirty, !assistantBusy,
+                   Date().timeIntervalSince(lastAssistantRun) >= settings.assistantInterval {
+                    refreshAssistant()
+                }
+            }
+        })
+    }
+
+    /// Adds every phrase finished since the last request as one new transcript block.
+    private func commitTranscript() {
+        guard committedSegments < segments.count else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let lines = segments[committedSegments...].map { "[\(formatter.string(from: $0.time))] \($0.speaker.label): \($0.text)" }
+        transcriptBlocks.append(lines.joined(separator: "\n"))
+        committedSegments = segments.count
+    }
+
+    /// The copilot request: the transcript (a cacheable, append-only prefix), then the instruction.
+    private func assistantRequest(instruction: String) -> LLMRequest {
+        var blocks = transcriptBlocks.isEmpty
+            ? ["(Nothing has been said in the meeting yet.)"]
+            : ["Meeting transcript so far:"] + transcriptBlocks
+        let breakpoint = transcriptBlocks.isEmpty ? nil : blocks.count - 1
+        blocks.append(instruction)
+        return LLMRequest(
+            model: settings.activeAssistantModel,
+            system: Prompts.assistantSystem(
+                readerLanguage: settings.readerLanguage.name,
+                spokenLanguage: spokenLocale.englishName,
+                notes: settings.meetingNotes),
+            blocks: blocks, cacheBreakpoint: breakpoint, effort: "medium", maxTokens: 4096)
+    }
+
+    func refreshAssistant() {
+        guard !assistantBusy else { return }
+        commitTranscript()
+        guard !transcriptBlocks.isEmpty else { return }
+        assistantBusy = true
+        assistantDirty = false
+        lastAssistantRun = Date()
+        let client = settings.client
+        let request = assistantRequest(instruction: Prompts.assistantRefresh)
+
+        assistantDraft = ""
+        Task { @MainActor [weak self] in
+            do {
+                let result = try await client.stream(request) { text in
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.assistantDraft += text
+                        self.assistantText = self.assistantDraft  // Replace the old notes once the new ones start arriving.
+                    }
+                }
+                if result.refused { self?.assistantText = "(Claude declined to answer this update.)" }
+                self?.assistantUpdated = Date()
+            } catch {
+                self?.errorMessage = error.localizedDescription
+            }
+            self?.assistantBusy = false
+        }
+    }
+
+    func ask(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !answerBusy else { return }
+        commitTranscript()
+        question = trimmed
+        answer = ""
+        answerBusy = true
+        let client = settings.client
+        let request = assistantRequest(instruction: Prompts.assistantQuestion(trimmed))
+
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await client.stream(request) { text in
+                    await MainActor.run { self?.answer += text }
+                }
+            } catch {
+                self?.errorMessage = error.localizedDescription
+            }
+            self?.answerBusy = false
+        }
+    }
+
+    // MARK: Export
+
+    var transcriptMarkdown: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        var text = "# Meeting transcript\n\n"
+        for segment in segments {
+            text += "**[\(formatter.string(from: segment.time))] \(segment.speaker.label):** \(segment.text)\n"
+            if !segment.translation.isEmpty { text += "> \(segment.translation)\n" }
+            text += "\n"
+        }
+        if !assistantText.isEmpty { text += "## Copilot notes\n\n\(assistantText)\n" }
+        return text
+    }
+
+    func copyTranscript() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(transcriptMarkdown, forType: .string)
+    }
+}
