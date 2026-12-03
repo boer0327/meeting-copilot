@@ -36,7 +36,11 @@ final class MeetingSession {
     @ObservationIgnored private var meTranscriber: LiveTranscriber?
     @ObservationIgnored private let themMeter = LevelMeter()
     @ObservationIgnored private let meMeter = LevelMeter()
-    @ObservationIgnored private var loops: [Task<Void, Never>] = []
+    @ObservationIgnored private var consumeTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var meterLoop: Task<Void, Never>?
+    @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var assistantTask: Task<Void, Never>?
+    @ObservationIgnored private var askTask: Task<Void, Never>?
     @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
 
     /// The transcript as append-only content blocks, so each copilot request reuses the cached prefix.
@@ -116,13 +120,11 @@ final class MeetingSession {
     func stop() async {
         guard isRunning else { return }
         status = "Finishing…"
-        await stopCapture()
+        await stopCapture(finalUpdate: true)
         status = "Stopped"
     }
 
-    private func stopCapture() async {
-        loops.forEach { $0.cancel() }
-        loops = []
+    private func stopCapture(finalUpdate: Bool = false) async {
         tap?.stop()
         mic?.stop()
         tap = nil
@@ -132,14 +134,36 @@ final class MeetingSession {
         await meTranscriber?.finish()
         themTranscriber = nil
         meTranscriber = nil
+        // Wait briefly for consume tasks to process the final events, then cancel the meter loop.
+        let pendingConsume = consumeTasks
+        await withTimeout(seconds: 2) {
+            for task in pendingConsume { await task.value }
+        }
+        pendingConsume.forEach { $0.cancel() }
+        consumeTasks = []
+        meterLoop?.cancel()
+        meterLoop = nil
         volatileThem = ""
         volatileMe = ""
         themLevel = 0
         meLevel = 0
         isRunning = false
+        // Let in-flight translations finish; trigger a final copilot update if anything is pending.
+        if finalUpdate && assistantDirty && settings.assistantAuto {
+            refreshAssistant()
+        }
     }
 
     func clear() {
+        tasks.values.forEach { $0.cancel() }
+        tasks = [:]
+        assistantTask?.cancel(); assistantTask = nil
+        askTask?.cancel(); askTask = nil
+        consumeTasks.forEach { $0.cancel() }
+        consumeTasks = []
+        meterLoop?.cancel(); meterLoop = nil
+        assistantBusy = false
+        answerBusy = false
         segments = []
         transcriptBlocks = []
         committedSegments = 0
@@ -153,7 +177,7 @@ final class MeetingSession {
     // MARK: Transcription
 
     private func consume(_ events: AsyncStream<LiveTranscriber.Event>, from speaker: Speaker) {
-        loops.append(Task { @MainActor [weak self] in
+        consumeTasks.append(Task { @MainActor [weak self] in
             for await event in events {
                 guard let self else { return }
                 switch event {
@@ -161,6 +185,8 @@ final class MeetingSession {
                     if speaker == .them { volatileThem = text } else { volatileMe = text }
                 case .final(let text):
                     finished(text, from: speaker)
+                case .error(let message):
+                    self.errorMessage = message
                 }
             }
         })
@@ -170,10 +196,12 @@ final class MeetingSession {
         // Without headphones the mic hears the call too: drop "Me" phrases that repeat what "Them" just said.
         if speaker == .me, isEcho(text) { return }
         var segment = Segment(speaker: speaker, text: text, time: Date())
-        if settings.translateEnabled { segment.translationState = .pending }
+        let shouldTranslate = settings.translateEnabled
+            && (settings.translateScope == .both || speaker == .them)
+        if shouldTranslate { segment.translationState = .pending }
         segments.append(segment)
         assistantDirty = true
-        if settings.translateEnabled { translate(segment.id) }
+        if shouldTranslate { translate(segment.id) }
     }
 
     private func isEcho(_ text: String) -> Bool {
@@ -205,20 +233,40 @@ final class MeetingSession {
         let client = settings.client
         let request = LLMRequest(
             model: settings.activeTranslationModel,
-            system: Prompts.translationSystem(target: settings.readerLanguage.name),
+            system: Prompts.translationSystem(
+                target: settings.readerLanguage.name,
+                notes: settings.meetingNotes,
+                glossary: settings.glossary),
             blocks: [Prompts.translationUser(current: current, earlier: earlier)],
             cacheBreakpoint: nil, effort: "low", maxTokens: 2048)
 
-        Task { @MainActor [weak self] in
+        tasks[id]?.cancel()
+        tasks[id] = Task { @MainActor [weak self] in
             do {
                 let result = try await client.stream(request) { text in
                     await MainActor.run { self?.appendTranslation(text, to: id) }
                 }
                 self?.finishTranslation(id, refused: result.refused)
             } catch {
-                self?.failTranslation(id, error)
+                if self?.isCancellation(error) ?? false {
+                    // Cancelled (e.g. Clear Transcript): reset to untranslated, not failed.
+                    if let index = self?.segments.firstIndex(where: { $0.id == id }) {
+                        self?.segments[index].translationState = .none
+                    }
+                } else {
+                    self?.failTranslation(id, error)
+                }
             }
+            if !Task.isCancelled { self?.tasks[id] = nil }
         }
+    }
+
+    /// Re-runs the translation for a failed segment.
+    func retryTranslation(_ id: UUID) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        segments[index].translation = ""
+        segments[index].translationState = .pending
+        translate(id)
     }
 
     private func appendTranslation(_ text: String, to id: UUID) {
@@ -229,7 +277,7 @@ final class MeetingSession {
     private func finishTranslation(_ id: UUID, refused: Bool) {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
         segments[index].translation = segments[index].translation.trimmingCharacters(in: .whitespacesAndNewlines)
-        if refused { segments[index].translation = "(translation unavailable)" }
+        if refused { segments[index].translation = "(translation unavailable — the provider declined)" }
         segments[index].translationState = .done
     }
 
@@ -243,7 +291,7 @@ final class MeetingSession {
     // MARK: Copilot
 
     private func startLoops() {
-        loops.append(Task { @MainActor [weak self] in
+        meterLoop = Task { @MainActor [weak self] in
             var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
@@ -258,7 +306,7 @@ final class MeetingSession {
                     refreshAssistant()
                 }
             }
-        })
+        }
     }
 
     /// Adds every phrase finished since the last request as one new transcript block.
@@ -298,7 +346,8 @@ final class MeetingSession {
         let request = assistantRequest(instruction: Prompts.assistantRefresh)
 
         assistantDraft = ""
-        Task { @MainActor [weak self] in
+        assistantTask?.cancel()
+        assistantTask = Task { @MainActor [weak self] in
             do {
                 let result = try await client.stream(request) { text in
                     await MainActor.run {
@@ -307,12 +356,15 @@ final class MeetingSession {
                         self.assistantText = self.assistantDraft  // Replace the old notes once the new ones start arriving.
                     }
                 }
-                if result.refused { self?.assistantText = "(Claude declined to answer this update.)" }
+                if result.refused { self?.assistantText = "(The provider declined to answer this update.)" }
                 self?.assistantUpdated = Date()
             } catch {
-                self?.errorMessage = error.localizedDescription
+                if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
             }
-            self?.assistantBusy = false
+            if !Task.isCancelled {
+                self?.assistantBusy = false
+                self?.assistantTask = nil
+            }
         }
     }
 
@@ -326,15 +378,36 @@ final class MeetingSession {
         let client = settings.client
         let request = assistantRequest(instruction: Prompts.assistantQuestion(trimmed))
 
-        Task { @MainActor [weak self] in
+        askTask?.cancel()
+        askTask = Task { @MainActor [weak self] in
             do {
                 _ = try await client.stream(request) { text in
                     await MainActor.run { self?.answer += text }
                 }
             } catch {
-                self?.errorMessage = error.localizedDescription
+                if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
             }
-            self?.answerBusy = false
+            if !Task.isCancelled {
+                self?.answerBusy = false
+                self?.askTask = nil
+            }
+        }
+    }
+
+    // MARK: Helpers
+
+    private func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
+    }
+
+    private func withTimeout(seconds: Double, _ body: @escaping @Sendable () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await body() }
+            group.addTask { try? await Task.sleep(for: .seconds(seconds)) }
+            await group.next()
+            group.cancelAll()
         }
     }
 

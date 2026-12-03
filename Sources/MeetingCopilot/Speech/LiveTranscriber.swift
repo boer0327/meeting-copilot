@@ -8,6 +8,7 @@ final class LiveTranscriber: @unchecked Sendable {
     enum Event: Sendable {
         case volatile(String)
         case final(String)
+        case error(String)
     }
 
     enum Failure: LocalizedError {
@@ -86,7 +87,9 @@ final class LiveTranscriber: @unchecked Sendable {
                         emit.yield(.volatile(text))
                     }
                 }
-            } catch {}
+            } catch {
+                emit.yield(.error(error.localizedDescription))
+            }
         }
         do {
             try await analyzer.start(inputSequence: input)

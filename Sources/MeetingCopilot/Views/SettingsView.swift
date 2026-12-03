@@ -17,6 +17,20 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Translation") {
+                Picker("Translate", selection: $settings.translateScope) {
+                    ForEach(TranslateScope.allCases) { Text($0.name).tag($0) }
+                }
+                VStack(alignment: .leading) {
+                    Text("Glossary (one term per line, format: source = target)")
+                    TextEditor(text: $settings.glossary)
+                        .font(.body)
+                        .frame(minHeight: 60)
+                    Text("e.g. “Q1 launch = Q1 发布”. Keeps terminology consistent across translations.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
             Section("Copilot") {
                 Toggle("Refresh suggestions automatically", isOn: $settings.assistantAuto)
                 Stepper(value: $settings.assistantInterval, in: 10...120, step: 5) {
@@ -46,10 +60,12 @@ struct SettingsView: View {
                 Text("Transcript, translations and copilot. Also View › Bigger Text (⌘+) and Smaller Text (⌘−).")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Keep window above other apps", isOn: $settings.alwaysOnTop)
+                Toggle("Hide window during screen sharing", isOn: $settings.hideDuringScreenShare)
             }
         }
         .formStyle(.grouped)
         .frame(width: 560)
+        .syncScreenShareHiding(settings.hideDuringScreenShare)
     }
 }
 

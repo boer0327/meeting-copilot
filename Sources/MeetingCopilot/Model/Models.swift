@@ -60,3 +60,11 @@ extension Locale {
         Locale.current.localizedString(forIdentifier: identifier) ?? identifier
     }
 }
+
+/// Which side(s) of the conversation get translated.
+enum TranslateScope: String, CaseIterable, Identifiable {
+    case both
+    case themOnly
+    var id: String { rawValue }
+    var name: String { self == .both ? "Them and Me" : "Them only" }
+}

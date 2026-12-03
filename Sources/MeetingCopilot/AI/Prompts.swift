@@ -1,8 +1,8 @@
 import Foundation
 
 enum Prompts {
-    static func translationSystem(target: String) -> String {
-        """
+    static func translationSystem(target: String, notes: String = "", glossary: String = "") -> String {
+        var prompt = """
         You are a live interpreter for a video meeting. You receive one utterance at a time, transcribed by \
         on-device speech recognition, so it may contain recognition errors, missing punctuation, or be a fragment \
         of a longer sentence.
@@ -14,6 +14,15 @@ enum Prompts {
         - Keep personal names, product names, and code identifiers as they are.
         - If the utterance is already in \(target), output it unchanged apart from fixing obvious recognition errors.
         """
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNotes.isEmpty {
+            prompt += "\n\nBackground about this meeting and the user's role:\n<background>\n\(trimmedNotes)\n</background>"
+        }
+        let trimmedGlossary = glossary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedGlossary.isEmpty {
+            prompt += "\n\nGlossary — keep these terms consistent (one term per line, format: source = target):\n<glossary>\n\(trimmedGlossary)\n</glossary>"
+        }
+        return prompt
     }
 
     static func translationUser(current: Segment, earlier: [Segment]) -> String {
@@ -22,6 +31,9 @@ enum Prompts {
             text += "<earlier>\n"
             for segment in earlier {
                 text += "\(segment.speaker.label): \(segment.text)\n"
+                if !segment.translation.isEmpty {
+                    text += "  → \(segment.translation)\n"
+                }
             }
             text += "</earlier>\n\n"
         }

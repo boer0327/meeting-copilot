@@ -1,3 +1,4 @@
+import AppKit
 import Speech
 import SwiftUI
 
@@ -28,6 +29,7 @@ struct ContentView: View {
         }
         .frame(minWidth: 760, minHeight: 480)
         .task { await loadLocales() }
+        .syncScreenShareHiding(settings.hideDuringScreenShare)
     }
 
     private var controls: some View {
@@ -146,6 +148,7 @@ private struct ErrorBanner: View {
 struct TranscriptView: View {
     var session: MeetingSession
     @Environment(\.textSize) private var textSize
+    @State private var userScrolledUp = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -155,7 +158,7 @@ struct TranscriptView: View {
                         EmptyTranscript(isRunning: session.isRunning)
                     }
                     ForEach(session.segments) { segment in
-                        SegmentRow(segment: segment)
+                        SegmentRow(segment: segment) { session.retryTranslation(segment.id) }
                     }
                     if !session.volatileThem.isEmpty {
                         VolatileRow(speaker: .them, text: session.volatileThem)
@@ -168,10 +171,17 @@ struct TranscriptView: View {
                 .font(.system(size: textSize))
                 .padding(16)
             }
-            .onChange(of: session.segments.count) { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: session.volatileThem) { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: session.segments.last?.translation) { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: textSize) { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: session.segments.count) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: session.volatileThem) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: session.volatileMe) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: session.segments.last?.translation) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: textSize) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentSize.height - geo.visibleRect.maxY
+            } action: { _, distanceFromBottom in
+                // Pause auto-scroll when the user scrolls up; resume when they reach the bottom.
+                userScrolledUp = distanceFromBottom > 40
+            }
         }
         .background(Color(nsColor: .textBackgroundColor))
     }
@@ -211,6 +221,7 @@ private struct SpeakerTag: View {
 
 private struct SegmentRow: View {
     var segment: Segment
+    var onRetry: () -> Void
     @Environment(\.textSize) private var textSize
 
     var body: some View {
@@ -229,7 +240,12 @@ private struct SegmentRow: View {
                 case .pending where segment.translation.isEmpty:
                     ProgressView().controlSize(.mini)
                 case .failed:
-                    Text("Translation failed").foregroundStyle(.red)
+                    HStack(spacing: 6) {
+                        Text("Translation failed").foregroundStyle(.red)
+                        Button("Retry", action: onRetry)
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
                 default:
                     Text(segment.translation)
                         .foregroundStyle(Color.accentColor)
@@ -335,5 +351,45 @@ private struct RichText: View {
             markdown: text,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
         Text(attributed).textSelection(.enabled).lineSpacing(3)
+    }
+}
+
+extension View {
+    /// Keeps this view's window (and other app windows) hidden during screen sharing.
+    func syncScreenShareHiding(_ hidden: Bool) -> some View {
+        background(WindowSharingAccessor(hidden: hidden))
+            .onChange(of: hidden) {
+                for window in NSApp.windows {
+                    window.sharingType = hidden ? .none : .readOnly
+                }
+            }
+    }
+}
+
+private struct WindowSharingAccessor: NSViewRepresentable {
+    var hidden: Bool
+
+    func makeNSView(context: Context) -> SharingNSView {
+        let view = SharingNSView()
+        view.hiddenFromSharing = hidden
+        return view
+    }
+
+    func updateNSView(_ view: SharingNSView, context: Context) {
+        view.hiddenFromSharing = hidden
+        view.apply()
+    }
+
+    final class SharingNSView: NSView {
+        var hiddenFromSharing = true
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            window?.sharingType = hiddenFromSharing ? .none : .readOnly
+        }
     }
 }

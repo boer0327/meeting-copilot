@@ -48,6 +48,12 @@ final class AppSettings {
     /// Seconds between automatic copilot refreshes (only when something new was said).
     var assistantInterval: Double { didSet { defaults.set(assistantInterval, forKey: "assistantInterval") } }
     var meetingNotes: String { didSet { defaults.set(meetingNotes, forKey: "meetingNotes") } }
+    /// Glossary / terminology to keep consistent in translations (one term per line).
+    var glossary: String { didSet { defaults.set(glossary, forKey: "glossary") } }
+    /// Which side(s) get translated.
+    var translateScope: TranslateScope { didSet { defaults.set(translateScope.rawValue, forKey: "translateScope") } }
+    /// Hide the window from screen sharing (Zoom/Teams/Meet).
+    var hideDuringScreenShare: Bool { didSet { defaults.set(hideDuringScreenShare, forKey: "hideDuringScreenShare") } }
     var alwaysOnTop: Bool { didSet { defaults.set(alwaysOnTop, forKey: "alwaysOnTop") } }
     /// Point size of the transcript, translations and copilot text.
     var textSize: Double { didSet { defaults.set(textSize, forKey: "textSize") } }
@@ -90,11 +96,14 @@ final class AppSettings {
         assistantAuto = d.object(forKey: "assistantAuto") as? Bool ?? true
         assistantInterval = d.object(forKey: "assistantInterval") as? Double ?? 20
         meetingNotes = d.string(forKey: "meetingNotes") ?? ""
+        glossary = d.string(forKey: "glossary") ?? ""
+        translateScope = TranslateScope(rawValue: d.string(forKey: "translateScope") ?? "") ?? .both
+        hideDuringScreenShare = d.object(forKey: "hideDuringScreenShare") as? Bool ?? true
         alwaysOnTop = d.object(forKey: "alwaysOnTop") as? Bool ?? false
         textSize = d.object(forKey: "textSize") as? Double ?? Self.defaultTextSize
 
         provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "") ?? .anthropic
-        translationModel = d.string(forKey: "translationModel") ?? "claude-opus-5-5"
+        translationModel = d.string(forKey: "translationModel") ?? "claude-haiku-5-5"
         assistantModel = d.string(forKey: "assistantModel") ?? "claude-opus-5-5"
         anthropicKey = Keychain.load(account: Keychain.anthropic)
             ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
@@ -140,11 +149,37 @@ final class AppSettings {
         case .anthropic:
             return anthropicKey.isEmpty ? LLMError.missingKey(provider: ClaudeClient.provider).localizedDescription : nil
         case .openAICompatible:
+            do {
+                _ = try OpenAICompatibleClient.url(openAIBaseURL, "chat/completions")
+            } catch {
+                return error.localizedDescription
+            }
             if openAITranslationModel.trimmingCharacters(in: .whitespaces).isEmpty {
                 return LLMError.missingModel.localizedDescription
             }
+            if isCloudEndpoint && openAIKey.trimmingCharacters(in: .whitespaces).isEmpty {
+                return LLMError.missingKey(provider: OpenAICompatibleClient.provider).localizedDescription
+            }
             return nil
         }
+    }
+
+    /// True for non-local endpoints (localhost and private LAN servers like Ollama/LM Studio need no key).
+    var isCloudEndpoint: Bool {
+        guard let host = URL(string: openAIBaseURL)?.host()?.lowercased() else { return true }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+            return false
+        }
+        return !Self.isPrivateIPv4(host)
+    }
+
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        return false
     }
 
     var providerSummary: String {

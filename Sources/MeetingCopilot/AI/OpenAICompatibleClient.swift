@@ -35,14 +35,24 @@ struct OpenAICompatibleClient: LLMClient {
 
         // One user message; providers with automatic prefix caching (OpenAI, DeepSeek…) reuse the
         // unchanged transcript prefix between copilot refreshes.
-        let body: [String: Any] = [
-            "model": request.model.trimmingCharacters(in: .whitespaces),
+        let model = request.model.trimmingCharacters(in: .whitespaces)
+        // Reasoning models (o1, o3, o4-mini, gpt-5 series) require max_completion_tokens.
+        let baseModel = (model.split(separator: "/").last.map(String.init) ?? model).lowercased()
+        let isReasoningModel = baseModel.hasPrefix("o1") || baseModel.hasPrefix("o3") || baseModel.hasPrefix("o4")
+            || baseModel.hasPrefix("gpt-5")
+        var body: [String: Any] = [
+            "model": model,
             "stream": true,
             "messages": [
                 ["role": "system", "content": request.system],
                 ["role": "user", "content": request.blocks.joined(separator: "\n\n")],
             ],
         ]
+        if isReasoningModel {
+            body["max_completion_tokens"] = request.maxTokens
+        } else {
+            body["max_tokens"] = request.maxTokens
+        }
         var urlRequest = Self.request(try Self.url(baseURL, "chat/completions"), apiKey: apiKey)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("text/event-stream", forHTTPHeaderField: "accept")
