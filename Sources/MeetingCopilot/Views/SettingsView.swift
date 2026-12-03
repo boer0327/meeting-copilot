@@ -1,9 +1,13 @@
 import SwiftUI
 
-struct SettingsView: View {
+public struct SettingsView: View {
     @Bindable var settings: AppSettings
 
-    var body: some View {
+    public init(settings: AppSettings) {
+        self.settings = settings
+    }
+
+    public var body: some View {
         Form {
             Section("AI provider") {
                 Picker("Provider", selection: $settings.provider) {

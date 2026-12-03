@@ -33,8 +33,9 @@ struct OpenAIPreset: Identifiable, Hashable {
 /// User preferences, persisted in UserDefaults (and API keys in the Keychain).
 @MainActor
 @Observable
-final class AppSettings {
-    private let defaults = UserDefaults.standard
+public final class AppSettings {
+    private let defaults: UserDefaults
+    private let persistKeysToKeychain: Bool
 
     /// The language people speak in the meeting (on-device speech recognition locale).
     var spokenLocaleID: String { didSet { defaults.set(spokenLocaleID, forKey: "spokenLocaleID") } }
@@ -54,13 +55,13 @@ final class AppSettings {
     var translateScope: TranslateScope { didSet { defaults.set(translateScope.rawValue, forKey: "translateScope") } }
     /// Hide the window from screen sharing (Zoom/Teams/Meet).
     var hideDuringScreenShare: Bool { didSet { defaults.set(hideDuringScreenShare, forKey: "hideDuringScreenShare") } }
-    var alwaysOnTop: Bool { didSet { defaults.set(alwaysOnTop, forKey: "alwaysOnTop") } }
+    public var alwaysOnTop: Bool { didSet { defaults.set(alwaysOnTop, forKey: "alwaysOnTop") } }
     /// Point size of the transcript, translations and copilot text.
-    var textSize: Double { didSet { defaults.set(textSize, forKey: "textSize") } }
-    static let textSizes: ClosedRange<Double> = 12...40
-    static let defaultTextSize: Double = 18
+    public var textSize: Double { didSet { defaults.set(textSize, forKey: "textSize") } }
+    public static let textSizes: ClosedRange<Double> = 12...40
+    public static let defaultTextSize: Double = 18
 
-    func adjustTextSize(by step: Double) {
+    public func adjustTextSize(by step: Double) {
         textSize = min(max(textSize + step, Self.textSizes.lowerBound), Self.textSizes.upperBound)
     }
 
@@ -71,23 +72,38 @@ final class AppSettings {
     // Claude
     var translationModel: String { didSet { defaults.set(translationModel, forKey: "translationModel") } }
     var assistantModel: String { didSet { defaults.set(assistantModel, forKey: "assistantModel") } }
-    var anthropicKey: String { didSet { Keychain.save(anthropicKey, account: Keychain.anthropic) } }
+    var anthropicKey: String {
+        didSet {
+            if persistKeysToKeychain { Keychain.save(anthropicKey, account: Keychain.anthropic) }
+        }
+    }
 
     // OpenAI-compatible
     var openAIBaseURL: String {
         didSet {
             defaults.set(openAIBaseURL, forKey: "openAIBaseURL")
+            guard persistKeysToKeychain else { return }
             // Each server keeps its own key: switching back to a provider brings its key back.
             let key = Keychain.load(account: Keychain.openAI(openAIBaseURL)) ?? ""
             if key != openAIKey { openAIKey = key }
         }
     }
-    var openAIKey: String { didSet { Keychain.save(openAIKey, account: Keychain.openAI(openAIBaseURL)) } }
+    var openAIKey: String {
+        didSet {
+            if persistKeysToKeychain { Keychain.save(openAIKey, account: Keychain.openAI(openAIBaseURL)) }
+        }
+    }
     var openAITranslationModel: String { didSet { defaults.set(openAITranslationModel, forKey: "openAITranslationModel") } }
     var openAIAssistantModel: String { didSet { defaults.set(openAIAssistantModel, forKey: "openAIAssistantModel") } }
 
-    init() {
-        let d = UserDefaults.standard
+    public convenience init() {
+        self.init(defaults: .standard, persistKeysToKeychain: true)
+    }
+
+    init(defaults: UserDefaults, persistKeysToKeychain: Bool) {
+        self.defaults = defaults
+        self.persistKeysToKeychain = persistKeysToKeychain
+        let d = defaults
         spokenLocaleID = d.string(forKey: "spokenLocaleID") ?? Locale.current.identifier(.bcp47)
         readerLanguageCode = d.string(forKey: "readerLanguageCode") ?? ReaderLanguage.systemDefault.code
         translateEnabled = d.object(forKey: "translateEnabled") as? Bool ?? true
@@ -105,12 +121,16 @@ final class AppSettings {
         provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "") ?? .anthropic
         translationModel = d.string(forKey: "translationModel") ?? "claude-haiku-5-5"
         assistantModel = d.string(forKey: "assistantModel") ?? "claude-opus-5-5"
-        anthropicKey = Keychain.load(account: Keychain.anthropic)
-            ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
+        if persistKeysToKeychain {
+            anthropicKey = Keychain.load(account: Keychain.anthropic)
+                ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? ""
+        } else {
+            anthropicKey = ""
+        }
 
         let baseURL = d.string(forKey: "openAIBaseURL") ?? OpenAIPreset.all[0].baseURL
         openAIBaseURL = baseURL
-        openAIKey = Keychain.load(account: Keychain.openAI(baseURL)) ?? ""
+        openAIKey = persistKeysToKeychain ? (Keychain.load(account: Keychain.openAI(baseURL)) ?? "") : ""
         openAITranslationModel = d.string(forKey: "openAITranslationModel") ?? ""
         openAIAssistantModel = d.string(forKey: "openAIAssistantModel") ?? ""
     }

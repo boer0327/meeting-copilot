@@ -245,13 +245,13 @@ final class ContextStore {
 
     // MARK: Distillation parsing & glossary merge
 
-    static func parseDistillOutput(_ output: String) -> (brief: String, glossary: String) {
+    nonisolated static func parseDistillOutput(_ output: String) -> (brief: String, glossary: String) {
         let brief = extractTag("brief", from: output) ?? output.trimmingCharacters(in: .whitespacesAndNewlines)
         let glossary = extractTag("glossary", from: output) ?? ""
         return (brief, glossary)
     }
 
-    static func mergeGlossary(existing: String, additions: String) -> String {
+    nonisolated static func mergeGlossary(existing: String, additions: String) -> String {
         let existingLines = existing.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -274,7 +274,7 @@ final class ContextStore {
         return merged.joined(separator: "\n")
     }
 
-    private static func extractTag(_ tag: String, from text: String) -> String? {
+    nonisolated private static func extractTag(_ tag: String, from text: String) -> String? {
         let open = "<\(tag)>"
         let close = "</\(tag)>"
         guard let start = text.range(of: open)?.upperBound,

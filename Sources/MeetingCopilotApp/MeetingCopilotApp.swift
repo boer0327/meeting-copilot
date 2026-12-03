@@ -1,3 +1,4 @@
+import MeetingCopilotCore
 import SwiftUI
 
 @main

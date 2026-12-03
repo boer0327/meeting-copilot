@@ -1,0 +1,66 @@
+import Foundation
+import XCTest
+@testable import MeetingCopilotCore
+
+final class PromptsAndModelsTests: XCTestCase {
+    func testTranslationSystemIncludesOptionalSectionsOnlyWhenNonEmpty() {
+        let minimal = Prompts.translationSystem(target: "Chinese (Simplified)")
+        XCTAssertTrue(minimal.contains("Chinese (Simplified)"))
+        XCTAssertFalse(minimal.contains("<background>"))
+        XCTAssertFalse(minimal.contains("<glossary>"))
+        XCTAssertFalse(minimal.contains("<context>"))
+
+        let full = Prompts.translationSystem(
+            target: "Chinese (Simplified)",
+            notes: "PM sync",
+            glossary: "Q1 launch = Q1 发布",
+            context: "Company: Acme")
+        XCTAssertTrue(full.contains("<background>\nPM sync\n</background>"))
+        XCTAssertTrue(full.contains("<glossary>\nQ1 launch = Q1 发布\n</glossary>"))
+        XCTAssertTrue(full.contains("<context>\nCompany: Acme\n</context>"))
+    }
+
+    func testTranslationUserIncludesEarlierTranslations() {
+        var earlierSeg = Segment(speaker: .them, text: "Let's check the roadmap.", time: Date())
+        earlierSeg.translation = "我们来看一下路线图。"
+        let current = Segment(speaker: .me, text: "Sounds good.", time: Date())
+
+        let prompt = Prompts.translationUser(current: current, earlier: [earlierSeg])
+        XCTAssertTrue(prompt.contains("<earlier>"))
+        XCTAssertTrue(prompt.contains("Them: Let's check the roadmap."))
+        XCTAssertTrue(prompt.contains("  → 我们来看一下路线图。"))
+        XCTAssertTrue(prompt.contains("<current speaker=\"Me\">\nSounds good.\n</current>"))
+    }
+
+    func testAssistantAndDistillPrompts() {
+        let sys = Prompts.assistantSystem(
+            readerLanguage: "Chinese (Simplified)",
+            spokenLanguage: "English",
+            notes: "Role: Tech Lead",
+            context: "<company_background>\nAcme AI\n</company_background>")
+        XCTAssertTrue(sys.contains("**Now:**"))
+        XCTAssertTrue(sys.contains("**Suggested reply:**"))
+        XCTAssertTrue(sys.contains("<company_background>\nAcme AI\n</company_background>"))
+        XCTAssertTrue(sys.contains("<background>\nRole: Tech Lead\n</background>"))
+
+        let distillSys = Prompts.distillSystem(readerLanguage: "Chinese (Simplified)", spokenLanguage: "English")
+        XCTAssertTrue(distillSys.contains("<brief>"))
+        XCTAssertTrue(distillSys.contains("<glossary>"))
+
+        let distillUser = Prompts.distillUser(company: "Acme", topic: "Pricing", documents: "Tier A = $99")
+        XCTAssertTrue(distillUser.contains("<company_background>\nAcme\n</company_background>"))
+        XCTAssertTrue(distillUser.contains("<meeting_topic>\nPricing\n</meeting_topic>"))
+        XCTAssertTrue(distillUser.contains("<documents>\nTier A = $99\n</documents>"))
+    }
+
+    func testModelsAndLocales() {
+        XCTAssertEqual(Speaker.me.label, "Me")
+        XCTAssertEqual(Speaker.them.label, "Them")
+        XCTAssertEqual(TranslateScope.both.name, "Them and Me")
+        XCTAssertEqual(TranslateScope.themOnly.name, "Them only")
+        XCTAssertTrue(ReaderLanguage.all.contains { $0.code == "zh-Hans" })
+        XCTAssertTrue(ReaderLanguage.all.contains { $0.code == "zh-Hant" })
+        XCTAssertFalse(ClaudeModel.all.isEmpty)
+        XCTAssertFalse(Locale(identifier: "en-US").englishName.isEmpty)
+    }
+}

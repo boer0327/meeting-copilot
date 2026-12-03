@@ -7,12 +7,17 @@ extension EnvironmentValues {
     @Entry var textSize: CGFloat = 18
 }
 
-struct ContentView: View {
+public struct ContentView: View {
     @Bindable var session: MeetingSession
     @Bindable var settings: AppSettings
     @State private var spokenLocales: [Locale] = []
 
-    var body: some View {
+    public init(session: MeetingSession, settings: AppSettings) {
+        self.session = session
+        self.settings = settings
+    }
+
+    public var body: some View {
         VStack(spacing: 0) {
             controls
             if let error = session.errorMessage {

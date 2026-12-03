@@ -1,0 +1,171 @@
+import Foundation
+import XCTest
+@testable import MeetingCopilotCore
+
+@MainActor
+final class MeetingSessionTests: XCTestCase {
+    private var suitesToClean: [String] = []
+    private var tempDir: URL!
+
+    override func setUp() async throws {
+        tempDir = try TestFixtures.makeTempDirectory()
+    }
+
+    override func tearDown() async throws {
+        for suite in suitesToClean {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        suitesToClean = []
+        if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
+    }
+
+    private func makeSession(client: MockLLMClient) -> (MeetingSession, AppSettings, ContextStore) {
+        let (settings, _, suite) = TestFixtures.makeIsolatedSettings()
+        suitesToClean.append(suite)
+        settings.readerLanguageCode = "zh-Hans"
+        settings.spokenLocaleID = "en-US"
+        let context = ContextStore(storageURL: tempDir.appending(path: "context.json"))
+        let session = MeetingSession(settings: settings, context: context, clientFactory: { client })
+        return (session, settings, context)
+    }
+
+    private func waitUntil(_ timeoutSeconds: Double = 2.0, condition: @escaping @MainActor () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testVolatileEventsAndEchoSuppression() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["你好"]),
+            MockLLMClient.Step(chunks: ["我们的路线图"]),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+        session.simulateTapActive = true
+
+        session.handleTranscriptEvent(.volatile("hello world"), from: .them)
+        XCTAssertEqual(session.volatileThem, "hello world")
+
+        session.handleTranscriptEvent(.final("We should review the Q1 product roadmap today"), from: .them)
+        XCTAssertEqual(session.segments.count, 1)
+
+        // Mic echo repeating "Them" (>= 60% word overlap) should be dropped
+        session.handleTranscriptEvent(.final("review the Q1 product roadmap today"), from: .me)
+        XCTAssertEqual(session.segments.count, 1)
+
+        // Distinct "Me" utterance should be kept
+        session.handleTranscriptEvent(.final("I agree let us check pricing next"), from: .me)
+        XCTAssertEqual(session.segments.count, 2)
+
+        // Error event surfaces banner
+        session.handleTranscriptEvent(.error("Speech failed"), from: .them)
+        XCTAssertEqual(session.errorMessage, "Speech failed")
+    }
+
+    func testTranslateScopeAndRetryAndRefusal() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["你们", "好"]),
+            MockLLMClient.Step(error: LLMError.stream(provider: "AI", message: "timeout")),
+            MockLLMClient.Step(chunks: ["重试成功"]),
+            MockLLMClient.Step(refused: true),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = true
+        settings.translateScope = .themOnly
+
+        // "Me" should NOT be translated when scope == .themOnly
+        session.handleTranscriptEvent(.final("Hi everyone"), from: .me)
+        XCTAssertEqual(session.segments.count, 1)
+        XCTAssertEqual(session.segments[0].translationState, .none)
+        XCTAssertEqual(mock.requests.count, 0)
+
+        // "Them" IS translated
+        session.handleTranscriptEvent(.final("Hello all"), from: .them)
+        await waitUntil { session.segments.count == 2 && session.segments[1].translationState == .done }
+        XCTAssertEqual(session.segments[1].translation, "你们好")
+
+        // Second "Them" fails, then retry succeeds
+        session.handleTranscriptEvent(.final("Can you hear me?"), from: .them)
+        await waitUntil { session.segments.count == 3 && session.segments[2].translationState == .failed }
+        XCTAssertNotNil(session.errorMessage)
+
+        session.errorMessage = nil
+        session.retryTranslation(session.segments[2].id)
+        await waitUntil { session.segments[2].translationState == .done }
+        XCTAssertEqual(session.segments[2].translation, "重试成功")
+
+        // Refusal sets friendly message
+        session.handleTranscriptEvent(.final("Something sensitive"), from: .them)
+        await waitUntil { session.segments.count == 4 && session.segments[3].translationState == .done }
+        XCTAssertTrue(session.segments[3].translation.contains("unavailable"))
+    }
+
+    func testCopilotRefreshAskContextDistillAndExport() async throws {
+        let mock = MockLLMClient(steps: [
+            // 1. Translation for segment 0
+            MockLLMClient.Step(chunks: ["我们的定价是多少？"]),
+            // 2. Copilot refresh
+            MockLLMClient.Step(chunks: ["**Now:** Asking about pricing.\n**Suggested reply:** We start at $99/seat."]),
+            // 3. Private Q&A
+            MockLLMClient.Step(chunks: ["Mention the annual discount."]),
+            // 4. Distill context
+            MockLLMClient.Step(chunks: ["<brief>\n• $99/seat\n</brief>\n<glossary>\nAnnual Plan = 年付方案\n</glossary>"]),
+        ])
+        let (session, settings, context) = makeSession(client: mock)
+        context.companyBackground = "Acme SaaS"
+        context.activePack.topic = "Pricing call"
+        settings.glossary = "Seat = 席位"
+
+        session.handleTranscriptEvent(.final("What is your pricing?"), from: .them)
+        await waitUntil { session.segments.first?.translationState == .done }
+
+        session.refreshAssistant()
+        await waitUntil { !session.assistantBusy && !session.assistantText.isEmpty }
+        XCTAssertTrue(session.assistantText.contains("Asking about pricing"))
+        XCTAssertNotNil(session.assistantUpdated)
+
+        // Verify prompt caching & context injection on copilot request
+        let copilotReq = mock.requests[1]
+        XCTAssertTrue(copilotReq.cacheSystem)
+        XCTAssertNotNil(copilotReq.cacheBreakpoint)
+        XCTAssertTrue(copilotReq.system.contains("Acme SaaS"))
+        XCTAssertTrue(copilotReq.system.contains("Pricing call"))
+
+        session.ask("How should I handle discounts?")
+        await waitUntil { !session.answerBusy && !session.answer.isEmpty }
+        XCTAssertEqual(session.question, "How should I handle discounts?")
+        XCTAssertEqual(session.answer, "Mention the annual discount.")
+
+        session.distillContext()
+        await waitUntil { !session.distillBusy && !context.activePack.distilledBrief.isEmpty }
+        XCTAssertTrue(context.activePack.useDistilledBrief)
+        XCTAssertTrue(settings.glossary.contains("Annual Plan = 年付方案"))
+
+        let md = session.transcriptMarkdown
+        XCTAssertTrue(md.contains("# Meeting transcript"))
+        XCTAssertTrue(md.contains("What is your pricing?"))
+        XCTAssertTrue(md.contains("> 我们的定价是多少？"))
+        XCTAssertTrue(md.contains("## Copilot notes"))
+    }
+
+    func testClearCancelsInFlightTasksWithoutErrorBanner() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["慢速翻译"], delayMillis: 500),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = true
+
+        session.handleTranscriptEvent(.final("Please wait a moment"), from: .them)
+        XCTAssertEqual(session.segments.count, 1)
+
+        session.clear()
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertTrue(session.segments.isEmpty)
+        XCTAssertNil(session.errorMessage)
+        XCTAssertFalse(session.assistantBusy)
+        XCTAssertFalse(session.answerBusy)
+    }
+}

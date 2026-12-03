@@ -1,14 +1,14 @@
 import Foundation
 
-enum Speaker: String, Sendable {
+public enum Speaker: String, Sendable {
     case me, them
     var label: String { self == .me ? "Me" : "Them" }
 }
 
-struct Segment: Identifiable, Sendable {
+public struct Segment: Identifiable, Sendable {
     enum TranslationState: Sendable { case none, pending, done, failed }
 
-    let id = UUID()
+    public let id = UUID()
     let speaker: Speaker
     var text: String
     let time: Date

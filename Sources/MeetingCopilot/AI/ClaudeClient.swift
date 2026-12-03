@@ -8,6 +8,7 @@ struct ClaudeClient: LLMClient {
     static let apiVersion = "2026-10-21"
 
     let apiKey: String
+    var session: URLSession = .shared
 
     /// Models that accept server-side refusal fallbacks (`fallbacks: "default"`). Haiku has none.
     private static func supportsFallbacks(_ model: String) -> Bool {
@@ -48,7 +49,7 @@ struct ClaudeClient: LLMClient {
         }
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+        let (bytes, response) = try await session.bytes(for: urlRequest)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw LLMError.http(provider: Self.provider, status: status, message: await SSE.errorMessage(from: bytes))

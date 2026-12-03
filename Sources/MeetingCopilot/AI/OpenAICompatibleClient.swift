@@ -7,6 +7,7 @@ struct OpenAICompatibleClient: LLMClient {
 
     let baseURL: String
     let apiKey: String
+    var session: URLSession = .shared
 
     static func url(_ base: String, _ path: String) throws -> URL {
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -58,7 +59,7 @@ struct OpenAICompatibleClient: LLMClient {
         urlRequest.setValue("text/event-stream", forHTTPHeaderField: "accept")
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+        let (bytes, response) = try await session.bytes(for: urlRequest)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             throw LLMError.http(provider: Self.provider, status: status, message: await SSE.errorMessage(from: bytes))
@@ -85,9 +86,9 @@ struct OpenAICompatibleClient: LLMClient {
     }
 
     /// The model IDs the server offers (`GET /models`), for the Settings picker.
-    static func listModels(baseURL: String, apiKey: String) async throws -> [String] {
+    static func listModels(baseURL: String, apiKey: String, session: URLSession = .shared) async throws -> [String] {
         let request = Self.request(try url(baseURL, "models"), apiKey: apiKey)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             let message = (SSE.json(String(decoding: data, as: UTF8.self))?["error"] as? [String: Any])?["message"]

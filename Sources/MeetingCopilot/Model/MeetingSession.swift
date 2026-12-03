@@ -6,14 +6,14 @@ import Observation
 /// and keeps the copilot panel up to date.
 @MainActor
 @Observable
-final class MeetingSession {
+public final class MeetingSession {
     // Transcript
-    private(set) var segments: [Segment] = []
+    public private(set) var segments: [Segment] = []
     private(set) var volatileThem = ""
     private(set) var volatileMe = ""
 
     // State
-    private(set) var isRunning = false
+    public private(set) var isRunning = false
     private(set) var isStarting = false
     private(set) var status = "Ready"
     var errorMessage: String?
@@ -54,9 +54,21 @@ final class MeetingSession {
     @ObservationIgnored private var assistantDraft = ""
     @ObservationIgnored private var distillDraft = ""
 
-    init(settings: AppSettings, context: ContextStore? = nil) {
+    @ObservationIgnored private let makeClient: @MainActor () -> any LLMClient
+    @ObservationIgnored var simulateTapActive = false
+
+    public convenience init(settings: AppSettings) {
+        self.init(settings: settings, context: nil, clientFactory: nil)
+    }
+
+    init(
+        settings: AppSettings,
+        context: ContextStore? = nil,
+        clientFactory: (@MainActor () -> any LLMClient)? = nil
+    ) {
         self.settings = settings
         self.context = context ?? ContextStore()
+        self.makeClient = clientFactory ?? { settings.client }
     }
 
     // MARK: Start / stop
@@ -159,7 +171,7 @@ final class MeetingSession {
         }
     }
 
-    func clear() {
+    public func clear() {
         tasks.values.forEach { $0.cancel() }
         tasks = [:]
         assistantTask?.cancel(); assistantTask = nil
@@ -184,17 +196,20 @@ final class MeetingSession {
     private func consume(_ events: AsyncStream<LiveTranscriber.Event>, from speaker: Speaker) {
         consumeTasks.append(Task { @MainActor [weak self] in
             for await event in events {
-                guard let self else { return }
-                switch event {
-                case .volatile(let text):
-                    if speaker == .them { volatileThem = text } else { volatileMe = text }
-                case .final(let text):
-                    finished(text, from: speaker)
-                case .error(let message):
-                    self.errorMessage = message
-                }
+                self?.handleTranscriptEvent(event, from: speaker)
             }
         })
+    }
+
+    func handleTranscriptEvent(_ event: LiveTranscriber.Event, from speaker: Speaker) {
+        switch event {
+        case .volatile(let text):
+            if speaker == .them { volatileThem = text } else { volatileMe = text }
+        case .final(let text):
+            finished(text, from: speaker)
+        case .error(let message):
+            errorMessage = message
+        }
     }
 
     private func finished(_ text: String, from speaker: Speaker) {
@@ -210,7 +225,7 @@ final class MeetingSession {
     }
 
     private func isEcho(_ text: String) -> Bool {
-        guard tap != nil else { return false }
+        guard tap != nil || simulateTapActive else { return false }
         let mine = Self.words(text)
         guard !mine.isEmpty else { return true }
         let cutoff = Date().addingTimeInterval(-20)
@@ -235,7 +250,7 @@ final class MeetingSession {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
         let current = segments[index]
         let earlier = Array(segments[max(0, index - 6)..<index])
-        let client = settings.client
+        let client = makeClient()
         let request = LLMRequest(
             model: settings.activeTranslationModel,
             system: Prompts.translationSystem(
@@ -358,7 +373,7 @@ final class MeetingSession {
 
         let targetPackID = context.activePack.id
         let spokenName = Locale(identifier: settings.spokenLocaleID).englishName
-        let client = settings.client
+        let client = makeClient()
         let request = LLMRequest(
             model: settings.activeAssistantModel,
             system: Prompts.distillSystem(
@@ -410,7 +425,7 @@ final class MeetingSession {
         assistantBusy = true
         assistantDirty = false
         lastAssistantRun = Date()
-        let client = settings.client
+        let client = makeClient()
         let request = assistantRequest(instruction: Prompts.assistantRefresh)
 
         assistantDraft = ""
@@ -443,7 +458,7 @@ final class MeetingSession {
         question = trimmed
         answer = ""
         answerBusy = true
-        let client = settings.client
+        let client = makeClient()
         let request = assistantRequest(instruction: Prompts.assistantQuestion(trimmed))
 
         askTask?.cancel()
@@ -494,7 +509,7 @@ final class MeetingSession {
         return text
     }
 
-    func copyTranscript() {
+    public func copyTranscript() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(transcriptMarkdown, forType: .string)
     }
