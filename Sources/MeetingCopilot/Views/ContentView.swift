@@ -173,46 +173,94 @@ struct TranscriptView: View {
     @Environment(\.textSize) private var textSize
     @State private var userScrolledUp = false
 
+    private struct ScrollMetrics: Equatable {
+        var topY: CGFloat
+        var contentHeight: CGFloat
+        var distanceFromBottom: CGFloat
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: textSize * 0.8) {
-                    if session.segments.isEmpty && session.volatileThem.isEmpty && session.volatileMe.isEmpty {
-                        EmptyTranscript(isRunning: session.isRunning)
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: textSize * 0.8) {
+                            if session.segments.isEmpty && session.volatileThem.isEmpty && session.volatileMe.isEmpty {
+                                EmptyTranscript(isRunning: session.isRunning)
+                            }
+                            if let restoredAt = session.restoredAt, !session.isRunning {
+                                Text("Restored from your last meeting (\(restoredAt, format: .dateTime.month().day().hour().minute())) — press Start for a new meeting.")
+                                    .font(.system(size: max(11, textSize * 0.65)))
+                                    .foregroundStyle(.secondary)
+                            }
+                            ForEach(session.segments) { segment in
+                                SegmentRow(segment: segment) { session.retryTranslation(segment.id) }
+                            }
+                            if !session.volatileThem.isEmpty {
+                                VolatileRow(speaker: .them, text: session.volatileThem, translation: session.interimThemTranslation)
+                            }
+                            if !session.volatileMe.isEmpty {
+                                VolatileRow(speaker: .me, text: session.volatileMe)
+                            }
+                        }
+                        .font(.system(size: textSize))
+                        .padding(16)
+                        Color.clear.frame(height: 1).id("bottom")
                     }
-                    if let restoredAt = session.restoredAt, !session.isRunning {
-                        Text("Restored from your last meeting (\(restoredAt, format: .dateTime.month().day().hour().minute())) — press Start for a new meeting.")
-                            .font(.system(size: max(11, textSize * 0.65)))
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(session.segments) { segment in
-                        SegmentRow(segment: segment) { session.retryTranslation(segment.id) }
-                    }
-                    if !session.volatileThem.isEmpty {
-                        VolatileRow(speaker: .them, text: session.volatileThem, translation: session.interimThemTranslation)
-                    }
-                    if !session.volatileMe.isEmpty {
-                        VolatileRow(speaker: .me, text: session.volatileMe)
-                    }
-                    Color.clear.frame(height: 1).id("bottom")
                 }
-                .font(.system(size: textSize))
-                .padding(16)
-            }
-            .onChange(of: session.segments.count) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: session.volatileThem) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: session.interimThemTranslation) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: session.volatileMe) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: session.segments.last?.translation) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: textSize) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentSize.height - geo.visibleRect.maxY
-            } action: { _, distanceFromBottom in
-                // Pause auto-scroll when the user scrolls up; resume when they reach the bottom.
-                userScrolledUp = distanceFromBottom > 40
+                .onChange(of: session.segments.count) { scrollToBottomIfPinned(proxy) }
+                .onChange(of: session.volatileThem) { scrollToBottomIfPinned(proxy) }
+                .onChange(of: session.interimThemTranslation) { scrollToBottomIfPinned(proxy) }
+                .onChange(of: session.volatileMe) { scrollToBottomIfPinned(proxy) }
+                .onChange(of: session.segments.last?.translation) { scrollToBottomIfPinned(proxy) }
+                .onChange(of: textSize) { scrollToBottomIfPinned(proxy) }
+                .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+                    ScrollMetrics(
+                        topY: geo.visibleRect.minY,
+                        contentHeight: geo.contentSize.height,
+                        distanceFromBottom: max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    )
+                } action: { old, new in
+                    if new.distanceFromBottom <= 24 {
+                        userScrolledUp = false
+                    } else {
+                        // Only treat this as a manual scroll-up if the viewport moved upward or
+                        // drifted away from the bottom without new content pushing height down.
+                        let userMovedUp = new.topY < old.topY - 2
+                        let scrolledWithoutGrowth = abs(new.contentHeight - old.contentHeight) < 0.5
+                            && new.distanceFromBottom > old.distanceFromBottom + 2
+                        if userMovedUp || scrolledWithoutGrowth {
+                            userScrolledUp = true
+                        }
+                    }
+                    if !userScrolledUp && new.distanceFromBottom > 1 {
+                        scrollToBottomIfPinned(proxy)
+                    }
+                }
+
+                if userScrolledUp {
+                    Button {
+                        userScrolledUp = false
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    } label: {
+                        Label("Jump to latest", systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .padding(12)
+                }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func scrollToBottomIfPinned(_ proxy: ScrollViewProxy) {
+        guard !userScrolledUp else { return }
+        Task { @MainActor in
+            guard !userScrolledUp else { return }
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
     }
 }
 
