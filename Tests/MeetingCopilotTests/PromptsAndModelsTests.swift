@@ -62,6 +62,45 @@ final class PromptsAndModelsTests: XCTestCase {
         XCTAssertTrue(ReaderLanguage.all.contains { $0.code == "zh-Hant" })
         XCTAssertFalse(ClaudeModel.all.isEmpty)
         XCTAssertFalse(Locale(identifier: "en-US").englishName.isEmpty)
+
+        // Reply intents each carry a distinct, non-empty instruction.
+        XCTAssertEqual(ReplyIntent.allCases.count, 4)
+        XCTAssertEqual(Set(ReplyIntent.allCases.map(\.instruction)).count, 4)
+    }
+
+    func testParseAssistantLayoutSplitsLiveSuggestionsAndNotes() {
+        let full = """
+        **Now:** They asked about pricing.
+        **Suggested reply:** We start at $99/seat.
+        **Ask:** What size is your team?
+        **Notes:** • Pricing discussed
+        • $99/seat mentioned
+        """
+        let parsed = Prompts.parseAssistantLayout(full)
+        XCTAssertTrue(parsed.live.contains("They asked about pricing."))
+        XCTAssertTrue(parsed.live.contains("What size is your team?"))
+        XCTAssertFalse(parsed.live.contains("$99/seat mentioned"))
+        XCTAssertEqual(parsed.suggestedReply, "We start at $99/seat.")
+        XCTAssertEqual(parsed.notes, "• Pricing discussed\n• $99/seat mentioned")
+
+        // Missing sections are simply absent.
+        let partial = "**Now:** Roadmap review.\n**Notes:** • Launch moved to Q3"
+        let partialParsed = Prompts.parseAssistantLayout(partial)
+        XCTAssertEqual(partialParsed.live, "**Now:** Roadmap review.")
+        XCTAssertEqual(partialParsed.suggestedReply, "")
+        XCTAssertEqual(partialParsed.notes, "• Launch moved to Q3")
+
+        // Text without labels is treated entirely as live suggestions.
+        let unlabeled = Prompts.parseAssistantLayout("Just some plain advice.")
+        XCTAssertEqual(unlabeled.live, "Just some plain advice.")
+        XCTAssertEqual(unlabeled.suggestedReply, "")
+        XCTAssertEqual(unlabeled.notes, "")
+
+        // Empty input stays empty everywhere.
+        let empty = Prompts.parseAssistantLayout("")
+        XCTAssertEqual(empty.live, "")
+        XCTAssertEqual(empty.suggestedReply, "")
+        XCTAssertEqual(empty.notes, "")
     }
 
     func testAssistantPromptBilingualSuggestionLanguage() {

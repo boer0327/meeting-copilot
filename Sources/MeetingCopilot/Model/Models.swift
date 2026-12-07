@@ -67,3 +67,41 @@ enum TranslateScope: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var name: String { self == .both ? "Them and Me" : "Them only" }
 }
+
+/// One-tap reply stances for the copilot panel. Each turns into a private question with a
+/// ready-made instruction, so the user can shape the suggested reply without typing.
+enum ReplyIntent: String, CaseIterable, Identifiable {
+    case agree, pushBack, clarify, buyTime
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .agree: "Agree"
+        case .pushBack: "Push back"
+        case .clarify: "Ask to clarify"
+        case .buyTime: "Buy time"
+        }
+    }
+
+    var instruction: String {
+        switch self {
+        case .agree: """
+            Draft a short reply that agrees with what they just said, adding one concrete supporting \
+            point from the transcript.
+            """
+        case .pushBack: """
+            Draft a short, respectful reply that pushes back on their last point, with one specific \
+            reason or counterexample from the transcript.
+            """
+        case .clarify: """
+            Draft one or two sharp questions asking them to clarify something ambiguous or incomplete \
+            in their last point.
+            """
+        case .buyTime: """
+            Draft a short reply that buys time without committing — for example asking for details in \
+            writing or promising a follow-up — while staying polite and specific.
+            """
+        }
+    }
+}

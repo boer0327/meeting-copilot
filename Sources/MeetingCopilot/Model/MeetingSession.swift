@@ -24,6 +24,9 @@ public final class MeetingSession {
 
     // Copilot
     private(set) var assistantText = ""
+    /// The latest copilot output split by its fixed layout, so the UI can show live suggestions
+    /// separately from the cumulative notes.
+    private(set) var assistantSections: (live: String, suggestedReply: String, notes: String) = ("", "", "")
     private(set) var assistantBusy = false
     private(set) var assistantUpdated: Date?
     private(set) var question = ""
@@ -223,6 +226,7 @@ public final class MeetingSession {
         transcriptBlocks = []
         committedSegments = 0
         assistantText = ""
+        assistantSections = ("", "", "")
         assistantUpdated = nil
         question = ""
         answer = ""
@@ -590,9 +594,14 @@ public final class MeetingSession {
                         guard let self else { return }
                         self.assistantDraft += text
                         self.assistantText = self.assistantDraft  // Replace the old notes once the new ones start arriving.
+                        self.assistantSections = Prompts.parseAssistantLayout(self.assistantDraft)
                     }
                 }
-                if result.refused { self?.assistantText = "(The provider declined to answer this update.)" }
+                if result.refused {
+                    let refusal = "(The provider declined to answer this update.)"
+                    self?.assistantText = refusal
+                    self?.assistantSections = Prompts.parseAssistantLayout(refusal)
+                }
                 self?.assistantUpdated = Date()
             } catch {
                 if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
@@ -604,11 +613,11 @@ public final class MeetingSession {
         }
     }
 
-    func ask(_ text: String) {
+    func ask(_ text: String, title: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !answerBusy else { return }
         commitTranscript()
-        question = trimmed
+        question = title ?? trimmed
         answer = ""
         answerBusy = true
         let client = makeClient()

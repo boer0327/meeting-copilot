@@ -192,6 +192,35 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertEqual(mock.requests.count, 2)
     }
 
+    func testAssistantOutputSplitsIntoSuggestionsAndNotes() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: [
+                "**Now:** They asked about pricing.\n**Suggested reply:** We start at $99/seat.\n"
+                    + "**Ask:** What size is your team?\n**Notes:** • Pricing discussed\n• $99/seat mentioned",
+            ]),
+            // Intent-driven private question: the instruction, not the button title, is asked.
+            MockLLMClient.Step(chunks: ["Sure — happy to align on the roadmap."]),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+
+        session.handleTranscriptEvent(.final("What are your thoughts on pricing?"), from: .them)
+        session.refreshAssistant()
+        await waitUntil { !session.assistantBusy && !session.assistantText.isEmpty }
+
+        XCTAssertTrue(session.assistantSections.live.contains("They asked about pricing."))
+        XCTAssertTrue(session.assistantSections.live.contains("What size is your team?"))
+        XCTAssertFalse(session.assistantSections.live.contains("$99/seat mentioned"))
+        XCTAssertEqual(session.assistantSections.suggestedReply, "We start at $99/seat.")
+        XCTAssertEqual(session.assistantSections.notes, "• Pricing discussed\n• $99/seat mentioned")
+
+        // A reply-intent button asks with the canned instruction but shows the short title.
+        session.ask(ReplyIntent.agree.instruction, title: ReplyIntent.agree.title)
+        await waitUntil { !session.answerBusy && !session.answer.isEmpty }
+        XCTAssertEqual(session.question, "Agree")
+        XCTAssertTrue(mock.requests[1].blocks.last?.contains("agrees with what they just said") ?? false)
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

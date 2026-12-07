@@ -307,6 +307,7 @@ struct CopilotView: View {
     @Environment(\.textSize) private var textSize
     @State private var draft = ""
     @State private var showingContext = false
+    @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -346,7 +347,36 @@ struct CopilotView: View {
                         Text("Suggestions appear here a few seconds after people start talking, and refresh as the conversation moves on.")
                             .foregroundStyle(.secondary)
                     } else {
-                        RichText(session.assistantText)
+                        HStack {
+                            Label("Live suggestions", systemImage: "bubble.left.and.bubble.right")
+                                .font(.subheadline).fontWeight(.semibold)
+                            Spacer()
+                            if !session.assistantSections.suggestedReply.isEmpty {
+                                Button(action: copySuggestedReply) {
+                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Copy the suggested reply")
+                            }
+                        }
+                        RichText(liveText)
+                        HStack(spacing: 6) {
+                            ForEach(ReplyIntent.allCases) { intent in
+                                Button(intent.title) {
+                                    session.ask(intent.instruction, title: intent.title)
+                                }
+                                .controlSize(.small)
+                                .disabled(session.answerBusy)
+                                .help("Draft a reply with this stance")
+                            }
+                            Spacer()
+                        }
+                        if !session.assistantSections.notes.isEmpty {
+                            Divider()
+                            Label("Meeting notes", systemImage: "note.text")
+                                .font(.subheadline).fontWeight(.semibold)
+                            RichText(session.assistantSections.notes)
+                        }
                         if let updated = session.assistantUpdated {
                             Text("Updated \(updated, format: .dateTime.hour().minute().second())")
                                 .font(.system(size: max(9, textSize * 0.6))).foregroundStyle(.tertiary)
@@ -388,6 +418,24 @@ struct CopilotView: View {
     private func send() {
         session.ask(draft)
         draft = ""
+    }
+
+    /// The live part of the copilot output; falls back to the full text when the model didn't
+    /// use the expected labels (or declined).
+    private var liveText: String {
+        session.assistantSections.live.isEmpty ? session.assistantText : session.assistantSections.live
+    }
+
+    private func copySuggestedReply() {
+        let reply = session.assistantSections.suggestedReply
+        guard !reply.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(reply, forType: .string)
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
     }
 }
 

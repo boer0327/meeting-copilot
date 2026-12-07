@@ -139,4 +139,36 @@ enum Prompts {
         Answer directly and briefly, using the transcript above. You don't need the usual layout for this answer.
         """
     }
+
+    /// Splits the copilot's fixed-layout output (**Now:** / **Suggested reply:** / **Ask:** /
+    /// **Notes:**) into live suggestions and cumulative notes, so the UI can show them apart.
+    /// Text without any known label is treated entirely as live suggestions.
+    static func parseAssistantLayout(_ text: String) -> (live: String, suggestedReply: String, notes: String) {
+        let labels = ["now", "suggested reply", "ask", "notes"]
+        var found: [(label: String, start: String.Index, contentStart: String.Index)] = []
+        for label in labels {
+            if let range = text.range(of: "**\(label):**", options: .caseInsensitive) {
+                found.append((label, range.lowerBound, range.upperBound))
+            }
+        }
+        guard !found.isEmpty else {
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), "", "")
+        }
+        found.sort { $0.start < $1.start }
+        var live = "", reply = "", notes = ""
+        for (index, item) in found.enumerated() {
+            let bodyEnd = index + 1 < found.count ? found[index + 1].start : text.endIndex
+            let body = String(text[item.contentStart..<bodyEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            switch item.label {
+            case "suggested reply": reply = body
+            case "notes": notes = body
+            default:
+                // Keep the bold label on live sections so they stay readable on their own.
+                let labeled = "**\(item.label.prefix(1).uppercased())\(item.label.dropFirst()):** \(body)"
+                live += live.isEmpty ? labeled : "\n" + labeled
+            }
+        }
+        return (live, reply, notes)
+    }
 }
