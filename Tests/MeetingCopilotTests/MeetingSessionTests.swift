@@ -221,6 +221,40 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertTrue(mock.requests[1].blocks.last?.contains("agrees with what they just said") ?? false)
     }
 
+    func testMultiTurnQuestionHistoryAndRefusal() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["First answer"]),
+            MockLLMClient.Step(chunks: ["Second answer"]),
+            MockLLMClient.Step(refused: true),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+
+        session.handleTranscriptEvent(.final("What is your pricing?"), from: .them)
+        session.ask("What is your pricing?")
+        await waitUntil { !session.answerBusy && session.answer == "First answer" }
+        XCTAssertEqual(session.qaHistory.count, 1)
+
+        // A follow-up keeps the history and carries the earlier Q&A into the request.
+        session.ask("And the discount?")
+        await waitUntil { !session.answerBusy && session.qaHistory.count == 2 && session.qaHistory[1].answer == "Second answer" }
+        let secondRequest = mock.requests[1]
+        XCTAssertTrue(secondRequest.blocks.contains("Q: What is your pricing?"))
+        XCTAssertTrue(secondRequest.blocks.contains("A: First answer"))
+        // The question being answered is asked, not repeated in the history.
+        XCTAssertFalse(secondRequest.blocks.contains("Q: And the discount?"))
+
+        // A refusal surfaces a friendly message instead of an empty answer.
+        session.ask("Anything else?")
+        await waitUntil { !session.answerBusy && session.qaHistory.count == 3 }
+        XCTAssertTrue(session.qaHistory[2].answer.contains("declined"))
+
+        // The export includes the private Q&A section.
+        let md = session.transcriptMarkdown
+        XCTAssertTrue(md.contains("## Private Q&A"))
+        XCTAssertTrue(md.contains("**Q:** And the discount?"))
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

@@ -29,8 +29,11 @@ public final class MeetingSession {
     private(set) var assistantSections: (live: String, suggestedReply: String, notes: String) = ("", "", "")
     private(set) var assistantBusy = false
     private(set) var assistantUpdated: Date?
-    private(set) var question = ""
-    private(set) var answer = ""
+    /// Private Q&A during the meeting, oldest first; the last item is the one in flight, if any.
+    private(set) var qaHistory: [QAExchange] = []
+    /// Convenience mirrors of the latest exchange, for simple bindings and tests.
+    var question: String { qaHistory.last?.question ?? "" }
+    var answer: String { qaHistory.last?.answer ?? "" }
     private(set) var answerBusy = false
     private(set) var distillBusy = false
 
@@ -228,8 +231,7 @@ public final class MeetingSession {
         assistantText = ""
         assistantSections = ("", "", "")
         assistantUpdated = nil
-        question = ""
-        answer = ""
+        qaHistory = []
         assistantDirty = false
         lastThemFinish = Date.distantPast
     }
@@ -484,11 +486,12 @@ public final class MeetingSession {
     }
 
     /// The copilot request: the transcript (a cacheable, append-only prefix), then the instruction.
-    private func assistantRequest(instruction: String) -> LLMRequest {
+    private func assistantRequest(instruction: String, history: [String] = []) -> LLMRequest {
         var blocks = transcriptBlocks.isEmpty
             ? ["(Nothing has been said in the meeting yet.)"]
             : ["Meeting transcript so far:"] + transcriptBlocks
         let breakpoint = transcriptBlocks.isEmpty ? nil : blocks.count - 1
+        blocks.append(contentsOf: history)
         blocks.append(instruction)
         // When the user speaks a different language than the meeting, suggested replies should be
         // in the language the user actually speaks.
@@ -617,17 +620,36 @@ public final class MeetingSession {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !answerBusy else { return }
         commitTranscript()
-        question = title ?? trimmed
-        answer = ""
+        qaHistory.append(QAExchange(question: title ?? trimmed, time: Date()))
+        let exchangeID = qaHistory[qaHistory.count - 1].id
         answerBusy = true
         let client = makeClient()
-        let request = assistantRequest(instruction: Prompts.assistantQuestion(trimmed))
+        // Earlier Q&A gives the copilot multi-turn context, so follow-up questions work.
+        var history: [String] = []
+        if qaHistory.count > 1 {
+            history.append("Earlier private questions you already answered in this meeting:")
+            for exchange in qaHistory.dropLast() {
+                history.append("Q: \(exchange.question)")
+                history.append("A: \(exchange.answer)")
+            }
+        }
+        let request = assistantRequest(instruction: Prompts.assistantQuestion(trimmed), history: history)
 
         askTask?.cancel()
         askTask = Task { @MainActor [weak self] in
             do {
-                _ = try await client.stream(request) { text in
-                    await MainActor.run { self?.answer += text }
+                let result = try await client.stream(request) { text in
+                    await MainActor.run {
+                        // Keyed by id: `clear()` may have replaced the array mid-stream.
+                        guard let self,
+                              let position = self.qaHistory.firstIndex(where: { $0.id == exchangeID }) else { return }
+                        self.qaHistory[position].answer += text
+                    }
+                }
+                if result.refused, let self {
+                    if let position = self.qaHistory.firstIndex(where: { $0.id == exchangeID }) {
+                        self.qaHistory[position].answer = "(The provider declined to answer this question.)"
+                    }
                 }
             } catch {
                 if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
@@ -668,6 +690,12 @@ public final class MeetingSession {
             text += "\n"
         }
         if !assistantText.isEmpty { text += "## Copilot notes\n\n\(assistantText)\n" }
+        if !qaHistory.isEmpty {
+            text += "\n## Private Q&A\n\n"
+            for exchange in qaHistory {
+                text += "**Q:** \(exchange.question)\n\n**A:** \(exchange.answer)\n\n"
+            }
+        }
         return text
     }
 

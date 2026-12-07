@@ -68,6 +68,15 @@ enum TranslateScope: String, CaseIterable, Identifiable {
     var name: String { self == .both ? "Them and Me" : "Them only" }
 }
 
+/// One private question the user asked the copilot during the meeting, with its answer.
+/// The answer streams in, so exchanges live in an array the session can append to.
+struct QAExchange: Identifiable {
+    let id = UUID()
+    let question: String
+    var answer = ""
+    let time: Date
+}
+
 /// One-tap reply stances for the copilot panel. Each turns into a private question with a
 /// ready-made instruction, so the user can shape the suggested reply without typing.
 enum ReplyIntent: String, CaseIterable, Identifiable {

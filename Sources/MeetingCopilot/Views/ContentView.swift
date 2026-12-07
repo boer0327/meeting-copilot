@@ -382,13 +382,13 @@ struct CopilotView: View {
                                 .font(.system(size: max(9, textSize * 0.6))).foregroundStyle(.tertiary)
                         }
                     }
-                    if !session.question.isEmpty {
+                    ForEach(session.qaHistory) { exchange in
                         Divider()
-                        Text("You asked: \(session.question)").fontWeight(.semibold)
-                        if session.answer.isEmpty && session.answerBusy {
+                        Text("You asked: \(exchange.question)").fontWeight(.semibold)
+                        if exchange.answer.isEmpty && session.answerBusy && exchange.id == session.qaHistory.last?.id {
                             ProgressView().controlSize(.small)
                         } else {
-                            RichText(session.answer)
+                            RichText(exchange.answer)
                         }
                     }
                 }
