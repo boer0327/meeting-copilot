@@ -66,7 +66,14 @@ public final class MeetingSession {
     @ObservationIgnored private var mySpokenLocale = Locale(identifier: "en-US")
 
     /// The transcript as append-only content blocks, so each copilot request reuses the cached prefix.
-    @ObservationIgnored private var transcriptBlocks: [String] = []
+    @ObservationIgnored private(set) var transcriptBlocks: [String] = []
+    /// Long-meeting rollup: once the blocks pass `rollupThreshold`, the older ones are folded
+    /// into `rollingSummary` by the assistant model; the recent blocks stay verbatim.
+    @ObservationIgnored private(set) var rollingSummary = ""
+    @ObservationIgnored private var rollupDraft = ""
+    @ObservationIgnored private var rollupTask: Task<Void, Never>?
+    @ObservationIgnored var rollupThreshold = 50
+    @ObservationIgnored var rollupKeepRecent = 20
     @ObservationIgnored private var committedSegments = 0
     @ObservationIgnored private var assistantDirty = false
     @ObservationIgnored private var lastAssistantRun = Date.distantPast
@@ -219,6 +226,7 @@ public final class MeetingSession {
         queuedTranslationIDs = []
         assistantTask?.cancel(); assistantTask = nil
         askTask?.cancel(); askTask = nil
+        rollupTask?.cancel(); rollupTask = nil
         consumeTasks.forEach { $0.cancel() }
         consumeTasks = []
         meterLoop?.cancel(); meterLoop = nil
@@ -227,6 +235,8 @@ public final class MeetingSession {
         answerBusy = false
         segments = []
         transcriptBlocks = []
+        rollingSummary = ""
+        rollupDraft = ""
         committedSegments = 0
         assistantText = ""
         assistantSections = ("", "", "")
@@ -476,13 +486,56 @@ public final class MeetingSession {
     }
 
     /// Adds every phrase finished since the last request as one new transcript block.
-    private func commitTranscript() {
+    /// Internal (not private) so tests can drive the rollup pipeline.
+    func commitTranscript() {
         guard committedSegments < segments.count else { return }
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let lines = segments[committedSegments...].map { "[\(formatter.string(from: $0.time))] \($0.speaker.label): \($0.text)" }
         transcriptBlocks.append(lines.joined(separator: "\n"))
         committedSegments = segments.count
+        maybeRollupTranscript()
+    }
+
+    /// Long meetings would grow the transcript blocks without bound. Past a threshold, fold the
+    /// older blocks into a rolling summary with the assistant model, keeping the most recent
+    /// blocks verbatim. On failure the transcript is left as-is (nothing is lost) and the next
+    /// commit retries.
+    private func maybeRollupTranscript() {
+        guard transcriptBlocks.count > rollupThreshold, rollupTask == nil else { return }
+        let keepRecent = min(rollupKeepRecent, transcriptBlocks.count)
+        let foldCount = transcriptBlocks.count - keepRecent
+        guard foldCount > 0 else { return }
+        let older = Array(transcriptBlocks[0..<foldCount])
+        let client = makeClient()
+        let previous = rollingSummary
+        rollupDraft = ""
+        let request = LLMRequest(
+            model: settings.activeAssistantModel,
+            system: Prompts.rollupSystem,
+            blocks: [Prompts.rollupUser(previous: previous, older: older)],
+            cacheBreakpoint: nil,
+            effort: "low",
+            maxTokens: 1024)
+
+        rollupTask = Task { @MainActor [weak self] in
+            do {
+                _ = try await client.stream(request) { text in
+                    await MainActor.run { self?.rollupDraft += text }
+                }
+                guard let self, !Task.isCancelled else { return }
+                let summary = self.rollupDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !summary.isEmpty else { return }
+                self.rollingSummary = summary
+                // `foldCount...` is the recent window plus anything appended while summarizing.
+                guard self.transcriptBlocks.count >= foldCount else { return }
+                let tail = Array(self.transcriptBlocks[foldCount...])
+                self.transcriptBlocks = ["Summary of the earlier meeting:\n" + summary] + tail
+            } catch {
+                // Keep the full transcript rather than lose content; the next commit retries.
+            }
+            if !Task.isCancelled { self?.rollupTask = nil }
+        }
     }
 
     /// The copilot request: the transcript (a cacheable, append-only prefix), then the instruction.

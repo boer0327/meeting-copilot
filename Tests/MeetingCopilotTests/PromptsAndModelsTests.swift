@@ -103,6 +103,16 @@ final class PromptsAndModelsTests: XCTestCase {
         XCTAssertEqual(empty.notes, "")
     }
 
+    func testRollupUserIncludesPreviousSummaryOnlyWhenPresent() {
+        let withPrevious = Prompts.rollupUser(previous: "• Old fact", older: ["[10:00:01] Them: hi"])
+        XCTAssertTrue(withPrevious.contains("<previous_summary>\n• Old fact\n</previous_summary>"))
+        XCTAssertTrue(withPrevious.contains("<older_transcript>\n[10:00:01] Them: hi\n</older_transcript>"))
+
+        let without = Prompts.rollupUser(previous: "  ", older: ["[10:00:02] Me: hello"])
+        XCTAssertFalse(without.contains("<previous_summary>"))
+        XCTAssertTrue(without.contains("<older_transcript>"))
+    }
+
     func testAssistantPromptBilingualSuggestionLanguage() {
         // Same language as the meeting: suggestions follow the meeting language.
         let same = Prompts.assistantSystem(

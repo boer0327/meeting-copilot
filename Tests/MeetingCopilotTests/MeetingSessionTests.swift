@@ -255,6 +255,45 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertTrue(md.contains("**Q:** And the discount?"))
     }
 
+    func testRollingSummaryFoldsOldTranscriptBlocks() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["• Early pricing decisions"]),
+            MockLLMClient.Step(chunks: ["ok"]),  // assistant refresh after the fold
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+        session.rollupThreshold = 6
+        session.rollupKeepRecent = 2
+
+        // Each commit turns the new phrases into one block, like periodic copilot refreshes do.
+        for i in 1...7 {
+            session.handleTranscriptEvent(.final("utterance \(i)"), from: .them)
+            session.commitTranscript()
+        }
+
+        // The rollup folds the first 5 blocks into one summary, keeping the 2 most recent.
+        await waitUntil { !session.rollingSummary.isEmpty }
+        XCTAssertEqual(session.rollingSummary, "• Early pricing decisions")
+        XCTAssertEqual(session.transcriptBlocks.count, 3)
+        XCTAssertTrue(session.transcriptBlocks[0].contains("Early pricing decisions"))
+        XCTAssertTrue(session.transcriptBlocks[1].contains("utterance 6"))
+        XCTAssertTrue(session.transcriptBlocks[2].contains("utterance 7"))
+
+        // The rollup request folded the older blocks, with no previous summary yet.
+        let rollupReq = mock.requests[0]
+        XCTAssertTrue(rollupReq.system.contains("running summary"))
+        XCTAssertTrue(rollupReq.blocks[0].contains("utterance 1"))
+        XCTAssertFalse(rollupReq.blocks[0].contains("utterance 6"))
+        XCTAssertFalse(rollupReq.blocks[0].contains("<previous_summary>"))
+
+        // The next assistant request sees the folded transcript.
+        session.refreshAssistant()
+        await waitUntil { session.assistantText == "ok" }
+        let transcript = mock.requests[1].blocks.joined(separator: "\n")
+        XCTAssertTrue(transcript.contains("Early pricing decisions"))
+        XCTAssertFalse(transcript.contains("utterance 1"))
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

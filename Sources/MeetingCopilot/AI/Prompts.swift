@@ -140,6 +140,23 @@ enum Prompts {
         """
     }
 
+    static let rollupSystem = """
+        You compress the older part of a meeting transcript into a running summary for a live copilot.
+        Output only the summary: dense bullet points, each starting with "• ", covering facts, numbers, \
+        decisions, action items, open questions, and anything the user would need in order to reply well \
+        later. Keep names and terminology exact. Under 300 words, no preamble, no closing remarks.
+        """
+
+    static func rollupUser(previous: String, older: [String]) -> String {
+        var text = ""
+        let trimmedPrevious = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPrevious.isEmpty {
+            text += "<previous_summary>\n\(trimmedPrevious)\n</previous_summary>\n\n"
+        }
+        text += "<older_transcript>\n\(older.joined(separator: "\n"))\n</older_transcript>"
+        return text
+    }
+
     /// Splits the copilot's fixed-layout output (**Now:** / **Suggested reply:** / **Ask:** /
     /// **Notes:**) into live suggestions and cumulative notes, so the UI can show them apart.
     /// Text without any known label is treated entirely as live suggestions.
