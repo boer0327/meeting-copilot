@@ -23,6 +23,7 @@ struct SessionSnapshot: Codable {
     var qaHistory: [SavedQuestion]
     var assistantText: String
     var rollingSummary: String
+    var postMeetingSummary: String?
 }
 
 /// Keeps the most recent meeting as a single local JSON file so it survives a restart.

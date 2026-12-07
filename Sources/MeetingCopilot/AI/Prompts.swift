@@ -192,8 +192,12 @@ enum Prompts {
         let labels = ["now", "suggested reply", "ask", "notes"]
         var found: [(label: String, start: String.Index, contentStart: String.Index)] = []
         for label in labels {
-            if let range = text.range(of: "**\(label):**", options: .caseInsensitive) {
-                found.append((label, range.lowerBound, range.upperBound))
+            let candidates = ["**\(label):**", "**\(label)**:"]
+            for marker in candidates {
+                if let range = text.range(of: marker, options: .caseInsensitive) {
+                    found.append((label, range.lowerBound, range.upperBound))
+                    break
+                }
             }
         }
         guard !found.isEmpty else {

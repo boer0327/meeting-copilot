@@ -65,8 +65,10 @@ public final class MeetingSession {
     @ObservationIgnored private var summaryDraft = ""
     /// Interim translation state: the volatile text the last interim run translated, and when.
     @ObservationIgnored private var interimTask: Task<Void, Never>?
+    @ObservationIgnored private var interimGeneration = 0
     @ObservationIgnored private var lastInterimSource = ""
     @ObservationIgnored private var lastInterimRun = Date.distantPast
+    @ObservationIgnored private var sessionDirty = false
     @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
     @ObservationIgnored private var mySpokenLocale = Locale(identifier: "en-US")
 
@@ -131,9 +133,19 @@ public final class MeetingSession {
         assistantText = snapshot.assistantText
         assistantSections = Prompts.parseAssistantLayout(snapshot.assistantText)
         rollingSummary = snapshot.rollingSummary
-        // The restored phrases will be committed as transcript blocks on the next copilot request.
-        transcriptBlocks = []
-        committedSegments = 0
+        postMeetingSummary = snapshot.postMeetingSummary ?? ""
+        // Preserve any rolling summary across restore; otherwise re-commit restored segments lazily.
+        if !snapshot.rollingSummary.isEmpty, segments.count > rollupKeepRecent {
+            let tailStart = segments.count - rollupKeepRecent
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss"
+            let tailLines = segments[tailStart...].map { "[\(formatter.string(from: $0.time))] \($0.speaker.label): \($0.text)" }
+            transcriptBlocks = ["Summary of the earlier meeting:\n" + snapshot.rollingSummary, tailLines.joined(separator: "\n")]
+            committedSegments = segments.count
+        } else {
+            transcriptBlocks = []
+            committedSegments = 0
+        }
         restoredAt = snapshot.savedAt
     }
 
@@ -295,6 +307,7 @@ public final class MeetingSession {
         assistantDirty = false
         lastThemFinish = Date.distantPast
         restoredAt = nil
+        sessionDirty = false
     }
 
     /// Saves the current transcript to the local store. Called when a meeting stops and
@@ -308,8 +321,10 @@ public final class MeetingSession {
             },
             qaHistory: qaHistory.map { SavedQuestion(question: $0.question, answer: $0.answer, time: $0.time) },
             assistantText: assistantText,
-            rollingSummary: rollingSummary)
+            rollingSummary: rollingSummary,
+            postMeetingSummary: postMeetingSummary.isEmpty ? nil : postMeetingSummary)
         store.save(snapshot)
+        sessionDirty = false
     }
 
     // MARK: Transcription
@@ -343,6 +358,7 @@ public final class MeetingSession {
     private func resetInterimTranslation() {
         interimTask?.cancel()
         interimTask = nil
+        interimGeneration += 1
         interimThemTranslation = ""
         lastInterimSource = ""
     }
@@ -356,6 +372,7 @@ public final class MeetingSession {
         if shouldTranslate { segment.translationState = .pending }
         segments.append(segment)
         assistantDirty = true
+        sessionDirty = true
         if speaker == .them { lastThemFinish = Date() }
         if shouldTranslate { translate(segment.id) }
     }
@@ -469,6 +486,7 @@ public final class MeetingSession {
         segments[index].translation = segments[index].translation.trimmingCharacters(in: .whitespacesAndNewlines)
         if refused { segments[index].translation = "(translation unavailable — the provider declined)" }
         segments[index].translationState = .done
+        sessionDirty = true
     }
 
     private func failTranslation(_ id: UUID, _ error: Error) {
@@ -492,7 +510,7 @@ public final class MeetingSession {
         let text = volatileThem
         guard text.count >= Self.minInterimChars, text != lastInterimSource else { return }
         let grown = text.count - lastInterimSource.count
-        let waitedLongEnough = now.timeIntervalSince(lastInterimRun) >= Self.interimInterval
+        let waitedLongEnough = now.timeIntervalSince(lastInterimRun) >= Self.interimInterval && grown >= 4
         guard grown >= Self.minInterimGrowth || waitedLongEnough else { return }
         runInterimTranslation(text)
     }
@@ -502,6 +520,8 @@ public final class MeetingSession {
         lastInterimRun = Date()
         interimThemTranslation = ""
         interimTask?.cancel()
+        interimGeneration += 1
+        let generation = interimGeneration
         let current = Segment(speaker: .them, text: text, time: Date())
         let earlier = Array(segments.suffix(4))
         let client = makeClient()
@@ -518,7 +538,10 @@ public final class MeetingSession {
         interimTask = Task { @MainActor [weak self] in
             do {
                 _ = try await client.stream(request) { chunk in
-                    await MainActor.run { self?.interimThemTranslation += chunk }
+                    await MainActor.run {
+                        guard let self, self.interimGeneration == generation, !Task.isCancelled else { return }
+                        self.interimThemTranslation += chunk
+                    }
                 }
             } catch {
                 // Best effort: interim translation stays silent on errors; the final translation follows.
@@ -540,7 +563,7 @@ public final class MeetingSession {
                 meLevel = meMeter.level
                 checkTurnBasedRefresh()
                 tick += 1
-                if tick % 600 == 0 { persistSession() }  // every minute, crash insurance
+                if tick % 600 == 0, sessionDirty { persistSession() }  // every minute when changed, crash insurance
                 if tick % 10 == 0 {
                     checkInterimTranslation()
                     if settings.assistantAuto, assistantDirty, !assistantBusy,
@@ -573,9 +596,11 @@ public final class MeetingSession {
         let keepRecent = min(rollupKeepRecent, transcriptBlocks.count)
         let foldCount = transcriptBlocks.count - keepRecent
         guard foldCount > 0 else { return }
-        let older = Array(transcriptBlocks[0..<foldCount])
-        let client = makeClient()
         let previous = rollingSummary
+        let olderStart = previous.isEmpty ? 0 : 1
+        let older = Array(transcriptBlocks[olderStart..<foldCount])
+        guard !older.isEmpty else { return }
+        let client = makeClient()
         rollupDraft = ""
         let request = LLMRequest(
             model: settings.activeAssistantModel,
@@ -693,6 +718,7 @@ public final class MeetingSession {
     /// `assistantInterval` poll stays as a fallback (e.g. after "Me" speaks, or long silences).
     func checkTurnBasedRefresh(now: Date = Date()) {
         guard settings.assistantAuto, assistantDirty, !assistantBusy,
+              volatileThem.isEmpty, volatileMe.isEmpty,
               lastThemFinish > lastAssistantRun,
               now.timeIntervalSince(lastThemFinish) >= assistantTurnPause else { return }
         refreshAssistant()
@@ -726,6 +752,7 @@ public final class MeetingSession {
                     self?.assistantSections = Prompts.parseAssistantLayout(refusal)
                 }
                 self?.assistantUpdated = Date()
+                self?.sessionDirty = true
             } catch {
                 if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
             }
@@ -771,6 +798,7 @@ public final class MeetingSession {
                         self.qaHistory[position].answer = "(The provider declined to answer this question.)"
                     }
                 }
+                self?.sessionDirty = true
             } catch {
                 if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
             }
@@ -829,6 +857,7 @@ public final class MeetingSession {
                 if result.refused, let self {
                     self.postMeetingSummary = "(The provider declined to summarize this meeting.)"
                 }
+                self?.sessionDirty = true
             } catch {
                 if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
             }
@@ -839,15 +868,30 @@ public final class MeetingSession {
         }
     }
 
+    private static let maxSummaryTranscriptCharacters = 60_000
+
     private func summaryTranscript() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
-        var text = ""
+        var lines: [String] = []
         for segment in segments {
-            text += "[\(formatter.string(from: segment.time))] \(segment.speaker.label): \(segment.text)\n"
-            if !segment.translation.isEmpty { text += "  (\(segment.translation))\n" }
+            var line = "[\(formatter.string(from: segment.time))] \(segment.speaker.label): \(segment.text)\n"
+            if !segment.translation.isEmpty { line += "  (\(segment.translation))\n" }
+            lines.append(line)
         }
-        return text
+        let full = lines.joined()
+        guard full.count > Self.maxSummaryTranscriptCharacters else { return full }
+
+        // For very long calls, keep the tail verbatim and prepend any rolling summary.
+        var tail = ""
+        for line in lines.reversed() {
+            if tail.count + line.count > Self.maxSummaryTranscriptCharacters { break }
+            tail = line + tail
+        }
+        if !rollingSummary.isEmpty {
+            return "Summary of earlier meeting:\n\(rollingSummary)\n\nRecent transcript:\n\(tail)"
+        }
+        return "[…earlier transcript truncated]\n" + tail
     }
 
     private func summaryQA() -> String {
@@ -866,6 +910,7 @@ public final class MeetingSession {
             text += "\n"
         }
         if !assistantText.isEmpty { text += "## Copilot notes\n\n\(assistantText)\n" }
+        if !postMeetingSummary.isEmpty { text += "\n## Meeting summary\n\n\(postMeetingSummary)\n" }
         if !qaHistory.isEmpty {
             text += "\n## Private Q&A\n\n"
             for exchange in qaHistory {

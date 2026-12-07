@@ -387,7 +387,15 @@ struct CopilotView: View {
                                 .help("Copy the suggested reply")
                             }
                         }
-                        RichText(liveText)
+                        if !liveText.isEmpty {
+                            RichText(liveText)
+                        }
+                        if !session.assistantSections.suggestedReply.isEmpty {
+                            RichText("**Suggested reply:** \(session.assistantSections.suggestedReply)")
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
                         HStack(spacing: 6) {
                             ForEach(ReplyIntent.allCases) { intent in
                                 Button(intent.title) {
@@ -448,10 +456,14 @@ struct CopilotView: View {
         draft = ""
     }
 
-    /// The live part of the copilot output; falls back to the full text when the model didn't
-    /// use the expected labels (or declined).
+    /// The live part of the copilot output (Now / Ask); falls back to the full text only when
+    /// none of the structured labels matched (e.g. plain prose or refusal).
     private var liveText: String {
-        session.assistantSections.live.isEmpty ? session.assistantText : session.assistantSections.live
+        let sections = session.assistantSections
+        if sections.live.isEmpty && sections.suggestedReply.isEmpty && sections.notes.isEmpty {
+            return session.assistantText
+        }
+        return sections.live
     }
 
     private func copySuggestedReply() {

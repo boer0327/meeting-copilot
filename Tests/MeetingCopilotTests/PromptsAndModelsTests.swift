@@ -101,6 +101,13 @@ final class PromptsAndModelsTests: XCTestCase {
         XCTAssertEqual(empty.live, "")
         XCTAssertEqual(empty.suggestedReply, "")
         XCTAssertEqual(empty.notes, "")
+
+        // Colon outside bold markers is also recognized.
+        let outsideColon = "**Now**: Discussing SLAs.\n**Suggested reply**: We guarantee 99.99%.\n**Notes**: • SLA target 99.99%"
+        let outsideParsed = Prompts.parseAssistantLayout(outsideColon)
+        XCTAssertEqual(outsideParsed.live, "**Now:** Discussing SLAs.")
+        XCTAssertEqual(outsideParsed.suggestedReply, "We guarantee 99.99%.")
+        XCTAssertEqual(outsideParsed.notes, "• SLA target 99.99%")
     }
 
     func testPostMeetingSummaryPrompt() {

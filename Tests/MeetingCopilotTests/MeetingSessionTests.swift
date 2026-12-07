@@ -178,6 +178,12 @@ final class MeetingSessionTests: XCTestCase {
 
         // Once Them has been quiet long enough, the turn-based refresh fires.
         try? await Task.sleep(for: .milliseconds(200))
+        // Still actively speaking mid-sentence: must NOT fire prematurely.
+        session.handleTranscriptEvent(.volatile("Wait let me finish"), from: .them)
+        session.checkTurnBasedRefresh()
+        XCTAssertEqual(mock.requests.count, 0)
+
+        session.handleTranscriptEvent(.volatile(""), from: .them)
         session.checkTurnBasedRefresh()
         await waitUntil { !session.assistantBusy && !session.assistantText.isEmpty }
         XCTAssertEqual(mock.requests.count, 1)
@@ -294,6 +300,17 @@ final class MeetingSessionTests: XCTestCase {
         let transcript = mock.requests[1].blocks.joined(separator: "\n")
         XCTAssertTrue(transcript.contains("Early pricing decisions"))
         XCTAssertFalse(transcript.contains("utterance 1"))
+
+        // Second rollup: <previous_summary> carries the earlier summary without duplicating it inside <older_transcript>.
+        mock.enqueue(MockLLMClient.Step(chunks: ["• Pricing and timeline settled"]))
+        for i in 8...11 {
+            session.handleTranscriptEvent(.final("utterance \(i)"), from: .them)
+            session.commitTranscript()
+        }
+        await waitUntil { session.rollingSummary == "• Pricing and timeline settled" }
+        let secondRollup = mock.requests[2]
+        XCTAssertTrue(secondRollup.blocks[0].contains("<previous_summary>\n• Early pricing decisions\n</previous_summary>"))
+        XCTAssertFalse(secondRollup.blocks[0].contains("Summary of the earlier meeting:"))
     }
 
     func testPostMeetingSummaryInReaderLanguage() async {
@@ -324,6 +341,8 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertTrue(req.blocks[0].contains("Let's settle on $99 per seat"))
         XCTAssertTrue(req.blocks[0].contains("<private_questions_during_the_meeting>"))
         XCTAssertTrue(req.blocks[0].contains("Who owns the contract?"))
+        XCTAssertTrue(session.transcriptMarkdown.contains("## Meeting summary"))
+        XCTAssertTrue(session.transcriptMarkdown.contains("Pricing was settled."))
     }
 
     func testCopilotRefreshAskContextDistillAndExport() async throws {
@@ -404,6 +423,9 @@ final class MeetingSessionTests: XCTestCase {
         session.handleTranscriptEvent(.final("We start at $99."), from: .me)
         session.ask("Who follows up?")
         await waitUntil { !session.answerBusy }
+        mock.enqueue(MockLLMClient.Step(chunks: ["**Summary:** Settled on $99."]))
+        session.summarizeMeeting()
+        await waitUntil { !session.summaryBusy && !session.postMeetingSummary.isEmpty }
         session.persistSession()
         XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path))
 
@@ -415,6 +437,7 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertEqual(restored.segments[1].speaker, .me)
         XCTAssertEqual(restored.qaHistory.count, 1)
         XCTAssertEqual(restored.qaHistory[0].question, "Who follows up?")
+        XCTAssertEqual(restored.postMeetingSummary, "**Summary:** Settled on $99.")
         XCTAssertNotNil(restored.restoredAt)
 
         // Clearing forgets the saved copy, so a restart can't bring it back.
