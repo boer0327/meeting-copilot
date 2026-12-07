@@ -76,3 +76,70 @@ This PR addresses the high-impact quick-win gaps identified in the project revie
 - `sharingType` is bound directly to each SwiftUI window's `NSWindow` via `WindowSharingAccessor` (`viewDidMoveToWindow`) and synced across `NSApp.windows` on toggle changes.
 - The glossary is free-text (one term per line); no structured parsing.
 - `TranslateScope` is persisted in UserDefaults; existing installs default to `.both`.
+
+---
+
+# Follow-up: translation depth, copilot UX, long meetings, and persistence
+
+The second batch works through the remaining review backlog, one commit per task.
+
+## Summary
+
+- **zh-Hans default** reader language (`3a6e8a6`), **translation throttling** (`7ed0fde`), and **separate spoken languages for Me/Them** (`486448b`).
+- **Interim translation** of in-progress speech (`ae327e7`).
+- **Turn-based copilot refresh** instead of only 20s polling (`03de650`).
+- **Copilot panel split** into live suggestions vs. cumulative notes, one-click copy of the suggested reply, and reply-intent buttons (`ed309e1`).
+- **Multi-turn private Q&A** history with refusal handling and export (`730cc28`).
+- **Rolling summary** bounds long-meeting transcript blocks (`2b013db`).
+- **Post-meeting summary** with decisions and action items, in the reader language (`1421146`).
+- **Session persistence**: the last meeting is saved locally and restored on launch (`55207d9`).
+
+## Changes
+
+### Interim translation (`ae327e7`)
+
+- Long in-progress "Them" speech (≥ 15 chars, grown ≥ 20 chars since last run, ≥ 3s apart) gets a best-effort live translation shown under the volatile line; it is silent on errors and cleared when the phrase finalizes.
+
+### Turn-based copilot (`03de650`)
+
+- The copilot refreshes ~1.8s after "Them" finishes a phrase (`checkTurnBasedRefresh`, gated on `lastThemFinish > lastAssistantRun`), so suggestions arrive at the end of each turn. The 20s periodic poll remains as a fallback.
+
+### Copilot panel (`ed309e1`)
+
+- `Prompts.parseAssistantLayout` splits the fixed-layout output into **live suggestions** (Now / Suggested reply / Ask) and **cumulative notes**, shown as separate sections.
+- **Copy button** copies just the suggested reply to the pasteboard.
+- **Reply intent buttons** — Agree, Push back, Ask to clarify, Buy time — each sends a canned private instruction (`ReplyIntent`) with a short display title (`ask(_:title:)`).
+
+### Multi-turn Q&A (`730cc28`)
+
+- `qaHistory: [QAExchange]` replaces the single overwritten question/answer; earlier Q&A is included in subsequent requests so follow-ups work. Streams are keyed by exchange id (safe against `clear()` mid-stream), refusals set a friendly message, and the export gains a `## Private Q&A` section.
+
+### Rolling summary (`2b013db`)
+
+- Past 50 transcript blocks, the older ones are folded by the assistant model (effort `low`) into `rollingSummary`; the 20 most recent blocks stay verbatim. Blocks appended while summarizing are preserved; on failure nothing is lost and the next commit retries.
+
+### Post-meeting summary (`1421146`)
+
+- `summarizeMeeting()` generates a **Summary / Decisions / Action items / Open questions** briefing in the reader language (default Simplified Chinese) from the full transcript plus private Q&A, with a copy button. On-demand via the Copilot header button.
+
+### Session persistence (`55207d9`)
+
+- New `SessionStore` saves the last meeting (segments + translations, Q&A, copilot notes, rolling summary) as one local JSON file in `~/Library/Application Support/MeetingCopilot/last-meeting.json` — on stop and every minute while running.
+- On launch the meeting is restored (with a "Restored from your last meeting" hint); pressing **Start** begins a clean meeting, and **Clear Transcript** deletes the saved copy. New `persistSession` setting (default on) in Settings › Session.
+
+## Files changed (follow-up batch)
+
+| File | Change |
+|---|---|
+| `Model/MeetingSession.swift` | Interim translation, turn-based refresh, `assistantSections`, `qaHistory`, rolling summary, `summarizeMeeting()`, session persistence & restore |
+| `Model/SessionStore.swift` | New: `SessionSnapshot`/`SessionStore` JSON persistence |
+| `Model/Models.swift` | New `QAExchange`, `ReplyIntent` |
+| `Model/AppSettings.swift` | `persistSession` setting |
+| `AI/Prompts.swift` | `parseAssistantLayout`, rollup prompts, post-meeting summary prompts |
+| `Views/ContentView.swift` | Copilot split/copy/intents, Q&A history list, summary section, restore hint |
+| `Views/SettingsView.swift` | Session section with persist toggle |
+
+## Testing (follow-up batch)
+
+- 43 tests via `swift test` (up from 32), including: interim translation, turn-based refresh, layout parsing, Q&A history + refusal, rolling summary fold, post-meeting summary prompt/content, persistence round-trip, `clear()` deletion, and corrupt-file resilience.
+- `swift build -c release --arch arm64` — passes.
