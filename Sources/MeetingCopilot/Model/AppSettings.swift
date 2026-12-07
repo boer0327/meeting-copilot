@@ -105,7 +105,9 @@ public final class AppSettings {
         self.persistKeysToKeychain = persistKeysToKeychain
         let d = defaults
         spokenLocaleID = d.string(forKey: "spokenLocaleID") ?? Locale.current.identifier(.bcp47)
-        readerLanguageCode = d.string(forKey: "readerLanguageCode") ?? ReaderLanguage.systemDefault.code
+        // Default to Simplified Chinese: this app's primary use is translating meetings into Chinese,
+        // regardless of the Mac's UI language.
+        readerLanguageCode = d.string(forKey: "readerLanguageCode") ?? ReaderLanguage.defaultCode
         translateEnabled = d.object(forKey: "translateEnabled") as? Bool ?? true
         micEnabled = d.object(forKey: "micEnabled") as? Bool ?? true
         meetingAppBundleID = d.string(forKey: "meetingAppBundleID") ?? ""

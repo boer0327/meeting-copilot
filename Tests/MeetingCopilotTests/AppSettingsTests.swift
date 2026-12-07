@@ -24,6 +24,8 @@ final class AppSettingsTests: XCTestCase {
         let settings = makeSettings()
         XCTAssertEqual(settings.translationModel, "claude-haiku-5-5")
         XCTAssertEqual(settings.assistantModel, "claude-opus-5-5")
+        XCTAssertEqual(settings.readerLanguageCode, ReaderLanguage.defaultCode)
+        XCTAssertEqual(settings.readerLanguage.code, ReaderLanguage.defaultCode)
         XCTAssertTrue(settings.hideDuringScreenShare)
         XCTAssertEqual(settings.translateScope, .both)
         XCTAssertEqual(settings.textSize, AppSettings.defaultTextSize)

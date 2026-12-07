@@ -29,12 +29,11 @@ struct ReaderLanguage: Hashable, Identifiable {
         ("th", "Thai"), ("id", "Indonesian"), ("sv", "Swedish"),
     ].map { ReaderLanguage(code: $0.0, name: $0.1) }
 
-    /// The entry matching the Mac's preferred language, else English.
-    static var systemDefault: ReaderLanguage {
-        let preferred = Locale.preferredLanguages.first ?? "en"
-        return all.first { preferred.hasPrefix($0.code) }
-            ?? all.first { preferred.hasPrefix(String($0.code.prefix(2))) }
-            ?? all[0]
+    /// The default reader language: Simplified Chinese (this app's primary use case).
+    static let defaultCode = "zh-Hans"
+
+    static var defaultLanguage: ReaderLanguage {
+        all.first { $0.code == defaultCode } ?? all[0]
     }
 }
 
