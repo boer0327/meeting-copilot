@@ -59,6 +59,8 @@ public final class AppSettings {
     var translateScope: TranslateScope { didSet { defaults.set(translateScope.rawValue, forKey: "translateScope") } }
     /// Hide the window from screen sharing (Zoom/Teams/Meet).
     var hideDuringScreenShare: Bool { didSet { defaults.set(hideDuringScreenShare, forKey: "hideDuringScreenShare") } }
+    /// Keep the last meeting's transcript on disk (local only) so it can be restored after a restart.
+    var persistSession: Bool { didSet { defaults.set(persistSession, forKey: "persistSession") } }
     public var alwaysOnTop: Bool { didSet { defaults.set(alwaysOnTop, forKey: "alwaysOnTop") } }
     /// Point size of the transcript, translations and copilot text.
     public var textSize: Double { didSet { defaults.set(textSize, forKey: "textSize") } }
@@ -122,6 +124,7 @@ public final class AppSettings {
         glossary = d.string(forKey: "glossary") ?? ""
         translateScope = TranslateScope(rawValue: d.string(forKey: "translateScope") ?? "") ?? .both
         hideDuringScreenShare = d.object(forKey: "hideDuringScreenShare") as? Bool ?? true
+        persistSession = d.object(forKey: "persistSession") as? Bool ?? true
         alwaysOnTop = d.object(forKey: "alwaysOnTop") as? Bool ?? false
         textSize = d.object(forKey: "textSize") as? Double ?? Self.defaultTextSize
 

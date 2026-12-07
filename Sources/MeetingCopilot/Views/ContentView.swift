@@ -180,6 +180,11 @@ struct TranscriptView: View {
                     if session.segments.isEmpty && session.volatileThem.isEmpty && session.volatileMe.isEmpty {
                         EmptyTranscript(isRunning: session.isRunning)
                     }
+                    if let restoredAt = session.restoredAt, !session.isRunning {
+                        Text("Restored from your last meeting (\(restoredAt, format: .dateTime.month().day().hour().minute())) — press Start for a new meeting.")
+                            .font(.system(size: max(11, textSize * 0.65)))
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(session.segments) { segment in
                         SegmentRow(segment: segment) { session.retryTranslation(segment.id) }
                     }

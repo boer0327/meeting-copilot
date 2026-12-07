@@ -19,13 +19,15 @@ final class MeetingSessionTests: XCTestCase {
         if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
     }
 
-    private func makeSession(client: MockLLMClient) -> (MeetingSession, AppSettings, ContextStore) {
+    private func makeSession(client: MockLLMClient, storeURL: URL? = nil) -> (MeetingSession, AppSettings, ContextStore) {
         let (settings, _, suite) = TestFixtures.makeIsolatedSettings()
         suitesToClean.append(suite)
         settings.readerLanguageCode = "zh-Hans"
         settings.spokenLocaleID = "en-US"
         let context = ContextStore(storageURL: tempDir.appending(path: "context.json"))
-        let session = MeetingSession(settings: settings, context: context, clientFactory: { client })
+        // Isolated per test unless the test wants to inspect the file itself.
+        let store = storeURL ?? tempDir.appending(path: "session-\(UUID().uuidString).json")
+        let session = MeetingSession(settings: settings, context: context, clientFactory: { client }, storeURL: store)
         return (session, settings, context)
     }
 
@@ -389,5 +391,52 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertNil(session.errorMessage)
         XCTAssertFalse(session.assistantBusy)
         XCTAssertFalse(session.answerBusy)
+    }
+
+    func testSessionPersistenceRoundTripAndClearDeletes() async {
+        let storeURL = tempDir.appending(path: "persist.json")
+        let mock = MockLLMClient(steps: [])
+
+        // First session: capture phrases and a private question, then save.
+        let (session, settings, _) = makeSession(client: mock, storeURL: storeURL)
+        settings.persistSession = true
+        session.handleTranscriptEvent(.final("What is your pricing?"), from: .them)
+        session.handleTranscriptEvent(.final("We start at $99."), from: .me)
+        session.ask("Who follows up?")
+        await waitUntil { !session.answerBusy }
+        session.persistSession()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path))
+
+        // A fresh session on the same file (like an app restart) restores the meeting.
+        let (restored, _, _) = makeSession(client: mock, storeURL: storeURL)
+        XCTAssertEqual(restored.segments.count, 2)
+        XCTAssertEqual(restored.segments[0].text, "What is your pricing?")
+        XCTAssertEqual(restored.segments[0].speaker, .them)
+        XCTAssertEqual(restored.segments[1].speaker, .me)
+        XCTAssertEqual(restored.qaHistory.count, 1)
+        XCTAssertEqual(restored.qaHistory[0].question, "Who follows up?")
+        XCTAssertNotNil(restored.restoredAt)
+
+        // Clearing forgets the saved copy, so a restart can't bring it back.
+        restored.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeURL.path))
+        XCTAssertTrue(restored.segments.isEmpty)
+        XCTAssertNil(restored.restoredAt)
+    }
+
+    func testPersistSessionRespectsSettingAndIgnoresCorruptFile() async throws {
+        let storeURL = tempDir.appending(path: "persist-off.json")
+        let (session, settings, _) = makeSession(client: MockLLMClient(), storeURL: storeURL)
+        settings.persistSession = false
+        session.handleTranscriptEvent(.final("Secret plans"), from: .them)
+        session.persistSession()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeURL.path))
+
+        // A corrupt saved file is ignored instead of crashing or half-restoring.
+        let corruptURL = tempDir.appending(path: "corrupt.json")
+        try "not json".write(to: corruptURL, atomically: true, encoding: .utf8)
+        let (broken, _, _) = makeSession(client: MockLLMClient(), storeURL: corruptURL)
+        XCTAssertTrue(broken.segments.isEmpty)
+        XCTAssertNil(broken.restoredAt)
     }
 }

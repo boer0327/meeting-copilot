@@ -66,6 +66,12 @@ public struct SettingsView: View {
                 Toggle("Keep window above other apps", isOn: $settings.alwaysOnTop)
                 Toggle("Hide window during screen sharing", isOn: $settings.hideDuringScreenShare)
             }
+
+            Section("Session") {
+                Toggle("Save transcript to disk after meetings", isOn: $settings.persistSession)
+                Text("Keeps the last meeting's transcript, Q&A and copilot notes in a local file so they can be restored after restarting the app. Nothing is uploaded; Clear Transcript deletes the saved copy.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 560)

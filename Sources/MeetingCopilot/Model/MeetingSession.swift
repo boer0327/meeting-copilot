@@ -90,6 +90,9 @@ public final class MeetingSession {
     @ObservationIgnored private var distillDraft = ""
 
     @ObservationIgnored private let makeClient: @MainActor () -> any LLMClient
+    @ObservationIgnored private let store: SessionStore
+    /// When a previous meeting was restored from disk at launch; nil in a fresh session.
+    private(set) var restoredAt: Date?
     @ObservationIgnored var simulateTapActive = false
 
     public convenience init(settings: AppSettings) {
@@ -99,17 +102,47 @@ public final class MeetingSession {
     init(
         settings: AppSettings,
         context: ContextStore? = nil,
-        clientFactory: (@MainActor () -> any LLMClient)? = nil
+        clientFactory: (@MainActor () -> any LLMClient)? = nil,
+        storeURL: URL? = nil
     ) {
         self.settings = settings
         self.context = context ?? ContextStore()
         self.makeClient = clientFactory ?? { settings.client }
+        self.store = SessionStore(fileURL: storeURL)
+        // Bring back the last meeting so it can be exported or summarized after a restart.
+        if let snapshot = store.load(), !snapshot.segments.isEmpty {
+            restore(from: snapshot)
+        }
+    }
+
+    /// Restores a saved meeting into this (stopped) session.
+    private func restore(from snapshot: SessionSnapshot) {
+        segments = snapshot.segments.map { saved in
+            var segment = Segment(
+                speaker: Speaker(rawValue: saved.speaker) ?? .them,
+                text: saved.text, time: saved.time)
+            segment.translation = saved.translation
+            if !saved.translation.isEmpty { segment.translationState = .done }
+            return segment
+        }
+        qaHistory = snapshot.qaHistory.map {
+            QAExchange(question: $0.question, answer: $0.answer, time: $0.time)
+        }
+        assistantText = snapshot.assistantText
+        assistantSections = Prompts.parseAssistantLayout(snapshot.assistantText)
+        rollingSummary = snapshot.rollingSummary
+        // The restored phrases will be committed as transcript blocks on the next copilot request.
+        transcriptBlocks = []
+        committedSegments = 0
+        restoredAt = snapshot.savedAt
     }
 
     // MARK: Start / stop
 
     func start() async {
         guard !isRunning, !isStarting else { return }
+        // A restored meeting is history, not part of the new one: start from a clean slate.
+        if restoredAt != nil { resetTranscriptState() }
         isStarting = true
         errorMessage = nil
         defer { isStarting = false }
@@ -218,6 +251,7 @@ public final class MeetingSession {
         themLevel = 0
         meLevel = 0
         isRunning = false
+        persistSession()
         // Let in-flight translations finish; trigger a final copilot update if anything is pending.
         if finalUpdate && assistantDirty && settings.assistantAuto {
             refreshAssistant()
@@ -240,6 +274,13 @@ public final class MeetingSession {
         assistantBusy = false
         answerBusy = false
         summaryBusy = false
+        resetTranscriptState()
+        // Clearing also forgets the saved copy, so a restart can't bring it back.
+        store.delete()
+    }
+
+    /// Wipes transcript, copilot, Q&A and summary state (kept when a meeting merely stops).
+    private func resetTranscriptState() {
         segments = []
         transcriptBlocks = []
         rollingSummary = ""
@@ -253,6 +294,22 @@ public final class MeetingSession {
         summaryDraft = ""
         assistantDirty = false
         lastThemFinish = Date.distantPast
+        restoredAt = nil
+    }
+
+    /// Saves the current transcript to the local store. Called when a meeting stops and
+    /// periodically while one runs, so a crash still leaves a recoverable meeting.
+    func persistSession() {
+        guard settings.persistSession, !segments.isEmpty else { return }
+        let snapshot = SessionSnapshot(
+            savedAt: Date(),
+            segments: segments.map {
+                SavedSegment(speaker: $0.speaker.rawValue, text: $0.text, time: $0.time, translation: $0.translation)
+            },
+            qaHistory: qaHistory.map { SavedQuestion(question: $0.question, answer: $0.answer, time: $0.time) },
+            assistantText: assistantText,
+            rollingSummary: rollingSummary)
+        store.save(snapshot)
     }
 
     // MARK: Transcription
@@ -483,6 +540,7 @@ public final class MeetingSession {
                 meLevel = meMeter.level
                 checkTurnBasedRefresh()
                 tick += 1
+                if tick % 600 == 0 { persistSession() }  // every minute, crash insurance
                 if tick % 10 == 0 {
                     checkInterimTranslation()
                     if settings.assistantAuto, assistantDirty, !assistantBusy,
