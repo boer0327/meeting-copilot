@@ -26,6 +26,11 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings.assistantModel, "claude-opus-5-5")
         XCTAssertEqual(settings.readerLanguageCode, ReaderLanguage.defaultCode)
         XCTAssertEqual(settings.readerLanguage.code, ReaderLanguage.defaultCode)
+        // "You speak" defaults to following the meeting's spoken language.
+        XCTAssertEqual(settings.mySpokenLocaleID, "")
+        XCTAssertEqual(settings.effectiveMySpokenLocaleID, settings.spokenLocaleID)
+        settings.mySpokenLocaleID = "zh-CN"
+        XCTAssertEqual(settings.effectiveMySpokenLocaleID, "zh-CN")
         XCTAssertTrue(settings.hideDuringScreenShare)
         XCTAssertEqual(settings.translateScope, .both)
         XCTAssertEqual(settings.textSize, AppSettings.defaultTextSize)

@@ -36,6 +36,7 @@ This builds `build/Meeting Copilot.app`, signs it with your Apple Development id
 2. In the toolbar, pick:
    - **Listen to:** your meeting app, or *All system audio*
    - **Spoken:** the language people speak in the meeting
+   - **You speak:** the language you speak into the mic, if it differs from the meeting (e.g. you speak Chinese in an English call). Copilot reply suggestions are then written in your language.
    - **My language:** the language you read (defaults to Chinese (Simplified))
 3. Press **Start (⌘R)**. macOS asks for:
    - **Microphone** access, for your own voice

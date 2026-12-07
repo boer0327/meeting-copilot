@@ -39,6 +39,10 @@ public final class AppSettings {
 
     /// The language people speak in the meeting (on-device speech recognition locale).
     var spokenLocaleID: String { didSet { defaults.set(spokenLocaleID, forKey: "spokenLocaleID") } }
+    /// The language the user speaks into the microphone. "" = same as `spokenLocaleID`.
+    var mySpokenLocaleID: String { didSet { defaults.set(mySpokenLocaleID, forKey: "mySpokenLocaleID") } }
+    /// The effective locale the user speaks (falls back to the meeting's language).
+    var effectiveMySpokenLocaleID: String { mySpokenLocaleID.isEmpty ? spokenLocaleID : mySpokenLocaleID }
     /// The language the user reads: translations and copilot notes are written in it.
     var readerLanguageCode: String { didSet { defaults.set(readerLanguageCode, forKey: "readerLanguageCode") } }
     var translateEnabled: Bool { didSet { defaults.set(translateEnabled, forKey: "translateEnabled") } }
@@ -105,6 +109,7 @@ public final class AppSettings {
         self.persistKeysToKeychain = persistKeysToKeychain
         let d = defaults
         spokenLocaleID = d.string(forKey: "spokenLocaleID") ?? Locale.current.identifier(.bcp47)
+        mySpokenLocaleID = d.string(forKey: "mySpokenLocaleID") ?? ""
         // Default to Simplified Chinese: this app's primary use is translating meetings into Chinese,
         // regardless of the Mac's UI language.
         readerLanguageCode = d.string(forKey: "readerLanguageCode") ?? ReaderLanguage.defaultCode

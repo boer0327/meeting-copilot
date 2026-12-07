@@ -45,7 +45,26 @@ enum Prompts {
         return text
     }
 
-    static func assistantSystem(readerLanguage: String, spokenLanguage: String, notes: String, context: String = "") -> String {
+    static func assistantSystem(
+        readerLanguage: String, spokenLanguage: String, notes: String, context: String = "",
+        userSpokenLanguage: String? = nil
+    ) -> String {
+        // When the user speaks a different language than the meeting, suggestions must be in the
+        // language the user actually speaks out loud.
+        let suggestionGuidance: String
+        if let userSpoken = userSpokenLanguage, userSpoken != spokenLanguage {
+            suggestionGuidance = """
+            Write in \(readerLanguage). The meeting is being held in \(spokenLanguage), but the user speaks \
+            \(userSpoken). When you suggest something the user could say out loud, write it in \(userSpoken) \
+            — that is what they will actually say — followed by a \(spokenLanguage) translation in parentheses.
+            """
+        } else {
+            suggestionGuidance = """
+            Write in \(readerLanguage). When you suggest something the user could say out loud, write it in the \
+            language the meeting is being held in (\(spokenLanguage)), followed by a \(readerLanguage) translation in \
+            parentheses if the languages differ.
+            """
+        }
         var prompt = """
         You are a real-time meeting copilot sitting beside the user during a live call. You see the running \
         transcript, produced by on-device speech recognition (expect some recognition errors). "Me" is the user, \
@@ -58,9 +77,7 @@ enum Prompts {
         in the company background, meeting topic, and reference documents provided below whenever relevant, and \
         flag if anything said conflicts with those documents.
 
-        Write in \(readerLanguage). When you suggest something the user could say out loud, write it in the \
-        language the meeting is being held in (\(spokenLanguage)), followed by a \(readerLanguage) translation in \
-        parentheses if the languages differ.
+        \(suggestionGuidance)
 
         Use exactly this layout, skipping any section with nothing useful in it:
         **Now:** one sentence on what is being discussed right now.

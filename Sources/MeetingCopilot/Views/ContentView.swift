@@ -68,6 +68,18 @@ public struct ContentView: View {
             .frame(maxWidth: 240)
             .disabled(session.isRunning)
 
+            if settings.micEnabled {
+                Picker("You speak", selection: $settings.mySpokenLocaleID) {
+                    Text("Same as Spoken").tag("")
+                    ForEach(spokenLocales, id: \.self) { locale in
+                        Text(locale.displayName).tag(locale.identifier(.bcp47))
+                    }
+                }
+                .frame(maxWidth: 200)
+                .disabled(session.isRunning)
+                .help("The language you speak into the microphone, if it differs from the meeting")
+            }
+
             Picker("My language", selection: $settings.readerLanguageCode) {
                 ForEach(ReaderLanguage.all) { language in Text(language.name).tag(language.code) }
             }
@@ -108,6 +120,12 @@ public struct ContentView: View {
         if !locales.contains(where: { $0.identifier(.bcp47) == settings.spokenLocaleID }),
            let match = await SpeechTranscriber.supportedLocale(equivalentTo: current) {
             settings.spokenLocaleID = match.identifier(.bcp47)
+        }
+        // Same for the user's own spoken language, when it is set explicitly.
+        if !settings.mySpokenLocaleID.isEmpty,
+           !locales.contains(where: { $0.identifier(.bcp47) == settings.mySpokenLocaleID }),
+           let match = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: settings.mySpokenLocaleID)) {
+            settings.mySpokenLocaleID = match.identifier(.bcp47)
         }
     }
 }

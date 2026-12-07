@@ -51,6 +51,7 @@ public final class MeetingSession {
     @ObservationIgnored private var askTask: Task<Void, Never>?
     @ObservationIgnored private var distillTask: Task<Void, Never>?
     @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
+    @ObservationIgnored private var mySpokenLocale = Locale(identifier: "en-US")
 
     /// The transcript as append-only content blocks, so each copilot request reuses the cached prefix.
     @ObservationIgnored private var transcriptBlocks: [String] = []
@@ -110,10 +111,23 @@ public final class MeetingSession {
             }
             self.tap = tap
 
-            // Me: the microphone.
+            // Me: the microphone. The user may speak a different language than the meeting.
             if settings.micEnabled {
                 if await MicrophoneSource.requestAccess() {
-                    let me = try await LiveTranscriber.start(locale: spokenLocale)
+                    var myLocale = spokenLocale
+                    let myLocaleID = settings.effectiveMySpokenLocaleID
+                    if myLocaleID != settings.spokenLocaleID {
+                        status = "Preparing on-device speech model for your language…"
+                        myLocale = try await LiveTranscriber.ensureModel(
+                            for: Locale(identifier: myLocaleID)
+                        ) { fraction in
+                            Task { @MainActor [weak self] in
+                                self?.status = "Downloading speech model… \(Int(fraction * 100))%"
+                            }
+                        }
+                    }
+                    mySpokenLocale = myLocale
+                    let me = try await LiveTranscriber.start(locale: myLocale)
                     meTranscriber = me
                     consume(me.events, from: .me)
                     let mic = MicrophoneSource()
@@ -131,7 +145,11 @@ public final class MeetingSession {
 
             isRunning = true
             let source = settings.meetingApp?.name ?? "all system audio"
-            status = "Listening to \(source) · \(spokenLocale.displayName)"
+            if mic != nil, mySpokenLocale != spokenLocale {
+                status = "Listening to \(source) · \(spokenLocale.displayName) · you speak \(mySpokenLocale.displayName)"
+            } else {
+                status = "Listening to \(source) · \(spokenLocale.displayName)"
+            }
             startLoops()
         } catch {
             errorMessage = error.localizedDescription
@@ -388,13 +406,17 @@ public final class MeetingSession {
             : ["Meeting transcript so far:"] + transcriptBlocks
         let breakpoint = transcriptBlocks.isEmpty ? nil : blocks.count - 1
         blocks.append(instruction)
+        // When the user speaks a different language than the meeting, suggested replies should be
+        // in the language the user actually speaks.
+        let userSpoken = mic != nil && mySpokenLocale != spokenLocale ? mySpokenLocale.englishName : nil
         return LLMRequest(
             model: settings.activeAssistantModel,
             system: Prompts.assistantSystem(
                 readerLanguage: settings.readerLanguage.name,
                 spokenLanguage: spokenLocale.englishName,
                 notes: settings.meetingNotes,
-                context: context.promptContext()),
+                context: context.promptContext(),
+                userSpokenLanguage: userSpoken),
             blocks: blocks,
             cacheBreakpoint: breakpoint,
             cacheSystem: context.hasContext || !transcriptBlocks.isEmpty,

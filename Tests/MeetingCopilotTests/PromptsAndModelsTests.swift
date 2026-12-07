@@ -63,4 +63,20 @@ final class PromptsAndModelsTests: XCTestCase {
         XCTAssertFalse(ClaudeModel.all.isEmpty)
         XCTAssertFalse(Locale(identifier: "en-US").englishName.isEmpty)
     }
+
+    func testAssistantPromptBilingualSuggestionLanguage() {
+        // Same language as the meeting: suggestions follow the meeting language.
+        let same = Prompts.assistantSystem(
+            readerLanguage: "Chinese (Simplified)", spokenLanguage: "English", notes: "")
+        XCTAssertTrue(same.contains("language the meeting is being held in (English)"))
+        XCTAssertFalse(same.contains("but the user speaks"))
+
+        // Bilingual: the user speaks Chinese in an English meeting — suggestions in Chinese.
+        let bilingual = Prompts.assistantSystem(
+            readerLanguage: "Chinese (Simplified)", spokenLanguage: "English", notes: "",
+            userSpokenLanguage: "Chinese (Simplified)")
+        XCTAssertTrue(bilingual.contains("but the user speaks Chinese (Simplified)"))
+        XCTAssertTrue(bilingual.contains("write it in Chinese (Simplified)"))
+        XCTAssertTrue(bilingual.contains("followed by a English translation in parentheses"))
+    }
 }
