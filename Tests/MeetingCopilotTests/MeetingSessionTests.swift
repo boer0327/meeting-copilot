@@ -128,6 +128,34 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertLessThan(mock.peakConcurrentStreams, 5)
     }
 
+    func testInterimTranslationOfLongVolatileSpeech() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["我们", "应该"]),
+            MockLLMClient.Step(chunks: ["回顾路线图"]),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = true
+        session.simulateTapActive = true
+
+        // Short fragments don't trigger an interim translation.
+        session.handleTranscriptEvent(.volatile("Yeah"), from: .them)
+        session.checkInterimTranslation()
+        XCTAssertEqual(mock.requests.count, 0)
+
+        // Long in-progress speech triggers a live translation.
+        session.handleTranscriptEvent(.volatile("We should review the Q1 product roadmap today"), from: .them)
+        session.checkInterimTranslation()
+        await waitUntil { !session.interimThemTranslation.isEmpty }
+        XCTAssertEqual(session.interimThemTranslation, "我们应该")
+
+        // The finished phrase clears the interim translation and gets its own final translation.
+        session.handleTranscriptEvent(.volatile(""), from: .them)
+        session.handleTranscriptEvent(.final("We should review the Q1 product roadmap today"), from: .them)
+        XCTAssertEqual(session.interimThemTranslation, "")
+        await waitUntil { session.segments.count == 1 && session.segments[0].translationState == .done }
+        XCTAssertEqual(session.segments[0].translation, "回顾路线图")
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

@@ -184,7 +184,7 @@ struct TranscriptView: View {
                         SegmentRow(segment: segment) { session.retryTranslation(segment.id) }
                     }
                     if !session.volatileThem.isEmpty {
-                        VolatileRow(speaker: .them, text: session.volatileThem)
+                        VolatileRow(speaker: .them, text: session.volatileThem, translation: session.interimThemTranslation)
                     }
                     if !session.volatileMe.isEmpty {
                         VolatileRow(speaker: .me, text: session.volatileMe)
@@ -196,6 +196,7 @@ struct TranscriptView: View {
             }
             .onChange(of: session.segments.count) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: session.volatileThem) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: session.interimThemTranslation) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: session.volatileMe) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: session.segments.last?.translation) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: textSize) { if !userScrolledUp { proxy.scrollTo("bottom", anchor: .bottom) } }
@@ -282,12 +283,19 @@ private struct SegmentRow: View {
 private struct VolatileRow: View {
     var speaker: Speaker
     var text: String
+    /// Best-effort live translation of an in-progress "Them" utterance, shown under the original.
+    var translation: String = ""
     @Environment(\.textSize) private var textSize
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             SpeakerTag(speaker: speaker).frame(width: speakerColumnWidth(textSize), alignment: .leading)
-            Text(text).foregroundStyle(.secondary).italic()
+            VStack(alignment: .leading, spacing: 2) {
+                Text(text).foregroundStyle(.secondary).italic()
+                if !translation.isEmpty {
+                    Text(translation).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }

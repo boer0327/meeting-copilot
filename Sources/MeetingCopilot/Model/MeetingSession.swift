@@ -11,6 +11,8 @@ public final class MeetingSession {
     public private(set) var segments: [Segment] = []
     private(set) var volatileThem = ""
     private(set) var volatileMe = ""
+    /// Best-effort live translation of the in-progress "Them" utterance (see `checkInterimTranslation`).
+    private(set) var interimThemTranslation = ""
 
     // State
     public private(set) var isRunning = false
@@ -50,6 +52,10 @@ public final class MeetingSession {
     @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var askTask: Task<Void, Never>?
     @ObservationIgnored private var distillTask: Task<Void, Never>?
+    /// Interim translation state: the volatile text the last interim run translated, and when.
+    @ObservationIgnored private var interimTask: Task<Void, Never>?
+    @ObservationIgnored private var lastInterimSource = ""
+    @ObservationIgnored private var lastInterimRun = Date.distantPast
     @ObservationIgnored private var spokenLocale = Locale(identifier: "en-US")
     @ObservationIgnored private var mySpokenLocale = Locale(identifier: "en-US")
 
@@ -184,6 +190,7 @@ public final class MeetingSession {
         consumeTasks = []
         meterLoop?.cancel()
         meterLoop = nil
+        resetInterimTranslation()
         volatileThem = ""
         volatileMe = ""
         themLevel = 0
@@ -205,6 +212,7 @@ public final class MeetingSession {
         consumeTasks.forEach { $0.cancel() }
         consumeTasks = []
         meterLoop?.cancel(); meterLoop = nil
+        resetInterimTranslation()
         assistantBusy = false
         answerBusy = false
         segments = []
@@ -230,12 +238,26 @@ public final class MeetingSession {
     func handleTranscriptEvent(_ event: LiveTranscriber.Event, from speaker: Speaker) {
         switch event {
         case .volatile(let text):
-            if speaker == .them { volatileThem = text } else { volatileMe = text }
+            if speaker == .them {
+                volatileThem = text
+                if text.isEmpty { resetInterimTranslation() }
+            } else {
+                volatileMe = text
+            }
         case .final(let text):
+            if speaker == .them { resetInterimTranslation() }
             finished(text, from: speaker)
         case .error(let message):
             errorMessage = message
         }
+    }
+
+    /// Cancels any in-flight interim translation and clears its state (a finished phrase takes over).
+    private func resetInterimTranslation() {
+        interimTask?.cancel()
+        interimTask = nil
+        interimThemTranslation = ""
+        lastInterimSource = ""
     }
 
     private func finished(_ text: String, from speaker: Speaker) {
@@ -368,6 +390,54 @@ public final class MeetingSession {
         errorMessage = error.localizedDescription
     }
 
+    // MARK: Interim translation
+
+    nonisolated static let minInterimChars = 15
+    nonisolated static let minInterimGrowth = 20
+    nonisolated static let interimInterval: TimeInterval = 3.0
+
+    /// Starts a best-effort live translation of the in-progress "Them" utterance, so long continuous
+    /// speech gets translated before the speaker pauses. Gated on length and growth so short fragments
+    /// ("Yeah", "So") don't each cost an API call. Internal for tests.
+    func checkInterimTranslation(now: Date = Date()) {
+        guard settings.translateEnabled else { return }
+        let text = volatileThem
+        guard text.count >= Self.minInterimChars, text != lastInterimSource else { return }
+        let grown = text.count - lastInterimSource.count
+        let waitedLongEnough = now.timeIntervalSince(lastInterimRun) >= Self.interimInterval
+        guard grown >= Self.minInterimGrowth || waitedLongEnough else { return }
+        runInterimTranslation(text)
+    }
+
+    private func runInterimTranslation(_ text: String) {
+        lastInterimSource = text
+        lastInterimRun = Date()
+        interimThemTranslation = ""
+        interimTask?.cancel()
+        let current = Segment(speaker: .them, text: text, time: Date())
+        let earlier = Array(segments.suffix(4))
+        let client = makeClient()
+        let request = LLMRequest(
+            model: settings.activeTranslationModel,
+            system: Prompts.translationSystem(
+                target: settings.readerLanguage.name,
+                notes: settings.meetingNotes,
+                glossary: settings.glossary,
+                context: context.compactTranslationContext()),
+            blocks: [Prompts.translationUser(current: current, earlier: earlier)],
+            cacheBreakpoint: nil, effort: "low", maxTokens: 2048)
+
+        interimTask = Task { @MainActor [weak self] in
+            do {
+                _ = try await client.stream(request) { chunk in
+                    await MainActor.run { self?.interimThemTranslation += chunk }
+                }
+            } catch {
+                // Best effort: interim translation stays silent on errors; the final translation follows.
+            }
+        }
+    }
+
     // MARK: Copilot
 
     private func startLoops() {
@@ -381,9 +451,12 @@ public final class MeetingSession {
                 themLevel = themMeter.level
                 meLevel = meMeter.level
                 tick += 1
-                if tick % 10 == 0, settings.assistantAuto, assistantDirty, !assistantBusy,
-                   Date().timeIntervalSince(lastAssistantRun) >= settings.assistantInterval {
-                    refreshAssistant()
+                if tick % 10 == 0 {
+                    checkInterimTranslation()
+                    if settings.assistantAuto, assistantDirty, !assistantBusy,
+                       Date().timeIntervalSince(lastAssistantRun) >= settings.assistantInterval {
+                        refreshAssistant()
+                    }
                 }
             }
         }
