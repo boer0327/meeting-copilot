@@ -26,6 +26,10 @@ final class MockLLMClient: LLMClient, @unchecked Sendable {
     }
 
     private let state = Mutex<(requests: [LLMRequest], steps: [Step])>(([], []))
+    /// Tracks how many streams overlap, to assert throttling.
+    private let inflight = Mutex<(current: Int, peak: Int)>((0, 0))
+
+    var peakConcurrentStreams: Int { inflight.withLock { $0.peak } }
 
     init(steps: [Step] = []) {
         state.withLock { $0.steps = steps }
@@ -40,6 +44,11 @@ final class MockLLMClient: LLMClient, @unchecked Sendable {
     }
 
     func stream(_ request: LLMRequest, onText: @escaping @Sendable (String) async -> Void) async throws -> LLMResult {
+        inflight.withLock {
+            $0.current += 1
+            $0.peak = max($0.peak, $0.current)
+        }
+        defer { inflight.withLock { $0.current -= 1 } }
         let step: Step = state.withLock { s in
             s.requests.append(request)
             return s.steps.isEmpty ? Step(chunks: ["ok"]) : s.steps.removeFirst()

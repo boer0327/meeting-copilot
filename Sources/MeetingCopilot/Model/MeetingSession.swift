@@ -41,6 +41,12 @@ public final class MeetingSession {
     @ObservationIgnored private var consumeTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var meterLoop: Task<Void, Never>?
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+    /// Translation throttling: at most `maxConcurrentTranslations` requests in flight; the rest queue up.
+    @ObservationIgnored private var activeTranslationIDs: Set<UUID> = []
+    @ObservationIgnored private var queuedTranslationIDs: [UUID] = []
+    /// Per-segment task generation, so a superseded (cancelled) task doesn't release a reused slot.
+    @ObservationIgnored private var translationGeneration: [UUID: Int] = [:]
+    nonisolated static let maxConcurrentTranslations = 3
     @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var askTask: Task<Void, Never>?
     @ObservationIgnored private var distillTask: Task<Void, Never>?
@@ -174,6 +180,8 @@ public final class MeetingSession {
     public func clear() {
         tasks.values.forEach { $0.cancel() }
         tasks = [:]
+        activeTranslationIDs = []
+        queuedTranslationIDs = []
         assistantTask?.cancel(); assistantTask = nil
         askTask?.cancel(); askTask = nil
         consumeTasks.forEach { $0.cancel() }
@@ -246,7 +254,27 @@ public final class MeetingSession {
 
     // MARK: Translation
 
+    /// Queues a translation, throttled to `maxConcurrentTranslations` in flight so rapid
+    /// back-and-forth speech can't exhaust the provider's rate limit.
     private func translate(_ id: UUID) {
+        guard segments.contains(where: { $0.id == id }) else { return }
+        guard !activeTranslationIDs.contains(id), !queuedTranslationIDs.contains(id) else { return }
+        if activeTranslationIDs.count < Self.maxConcurrentTranslations {
+            startTranslation(id)
+        } else {
+            queuedTranslationIDs.append(id)
+        }
+    }
+
+    /// Releases a translation slot and starts the next queued translation, if any.
+    private func translationFinished(_ id: UUID) {
+        activeTranslationIDs.remove(id)
+        guard !queuedTranslationIDs.isEmpty else { return }
+        let next = queuedTranslationIDs.removeFirst()
+        startTranslation(next)
+    }
+
+    private func startTranslation(_ id: UUID) {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
         let current = segments[index]
         let earlier = Array(segments[max(0, index - 6)..<index])
@@ -261,7 +289,9 @@ public final class MeetingSession {
             blocks: [Prompts.translationUser(current: current, earlier: earlier)],
             cacheBreakpoint: nil, effort: "low", maxTokens: 2048)
 
-        tasks[id]?.cancel()
+        activeTranslationIDs.insert(id)
+        let generation = (translationGeneration[id] ?? 0) + 1
+        translationGeneration[id] = generation
         tasks[id] = Task { @MainActor [weak self] in
             do {
                 let result = try await client.stream(request) { text in
@@ -279,12 +309,23 @@ public final class MeetingSession {
                 }
             }
             if !Task.isCancelled { self?.tasks[id] = nil }
+            // Only release the slot if this task is still the current one for the segment
+            // (a retry may have superseded it).
+            if self?.translationGeneration[id] == generation {
+                self?.translationFinished(id)
+            }
         }
     }
 
     /// Re-runs the translation for a failed segment.
     func retryTranslation(_ id: UUID) {
         guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        // Drop any stale task/slot for this segment, then re-enqueue through the throttle.
+        tasks[id]?.cancel()
+        tasks[id] = nil
+        translationGeneration[id, default: 0] += 1
+        activeTranslationIDs.remove(id)
+        queuedTranslationIDs.removeAll { $0 == id }
         segments[index].translation = ""
         segments[index].translationState = .pending
         translate(id)

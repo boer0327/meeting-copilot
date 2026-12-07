@@ -102,6 +102,32 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertTrue(session.segments[3].translation.contains("unavailable"))
     }
 
+    func testTranslationConcurrencyIsThrottled() async {
+        // Five rapid "Them" utterances, each translation taking 80ms. The throttle must keep
+        // at most maxConcurrentTranslations requests in flight while still translating all of them.
+        let steps = (0..<5).map { _ in MockLLMClient.Step(chunks: ["译"], delayMillis: 80) }
+        let mock = MockLLMClient(steps: steps)
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = true
+        session.simulateTapActive = true
+
+        for i in 1...5 {
+            session.handleTranscriptEvent(.final("utterance number \(i)"), from: .them)
+        }
+        XCTAssertEqual(session.segments.count, 5)
+
+        await waitUntil(5) {
+            session.segments.allSatisfy { $0.translationState == .done }
+        }
+        XCTAssertEqual(mock.requests.count, 5)
+        XCTAssertTrue(session.segments.allSatisfy { $0.translation == "译" })
+        XCTAssertLessThanOrEqual(
+            mock.peakConcurrentStreams, MeetingSession.maxConcurrentTranslations,
+            "More than \(MeetingSession.maxConcurrentTranslations) translations ran concurrently")
+        // With 5 slow requests and a cap of 3, throttling should actually engage (peak < 5).
+        XCTAssertLessThan(mock.peakConcurrentStreams, 5)
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0
