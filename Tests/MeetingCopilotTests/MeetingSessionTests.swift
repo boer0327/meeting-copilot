@@ -156,6 +156,42 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertEqual(session.segments[0].translation, "回顾路线图")
     }
 
+    func testTurnBasedCopilotRefreshAfterThemPauses() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["**Suggested reply:** Sure, let's walk through it."]),
+            MockLLMClient.Step(chunks: ["**Suggested reply:** On pricing, we start at $99."]),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+        session.assistantTurnPause = 0.15
+
+        // Nothing has been said yet: no refresh.
+        session.checkTurnBasedRefresh()
+        XCTAssertEqual(mock.requests.count, 0)
+
+        // Right after Them's phrase, the pause has not elapsed yet.
+        session.handleTranscriptEvent(.final("So what are your thoughts on the roadmap?"), from: .them)
+        session.checkTurnBasedRefresh()
+        XCTAssertEqual(mock.requests.count, 0)
+
+        // Once Them has been quiet long enough, the turn-based refresh fires.
+        try? await Task.sleep(for: .milliseconds(200))
+        session.checkTurnBasedRefresh()
+        await waitUntil { !session.assistantBusy && !session.assistantText.isEmpty }
+        XCTAssertEqual(mock.requests.count, 1)
+
+        // No further refresh until Them speaks again.
+        session.checkTurnBasedRefresh()
+        XCTAssertEqual(mock.requests.count, 1)
+
+        // A new turn triggers exactly one more refresh.
+        session.handleTranscriptEvent(.final("And what about pricing?"), from: .them)
+        try? await Task.sleep(for: .milliseconds(200))
+        session.checkTurnBasedRefresh()
+        await waitUntil { mock.requests.count == 2 }
+        XCTAssertEqual(mock.requests.count, 2)
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

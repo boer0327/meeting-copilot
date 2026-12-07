@@ -64,6 +64,10 @@ public final class MeetingSession {
     @ObservationIgnored private var committedSegments = 0
     @ObservationIgnored private var assistantDirty = false
     @ObservationIgnored private var lastAssistantRun = Date.distantPast
+    /// When "Them" last finished a phrase — drives the turn-based copilot refresh.
+    @ObservationIgnored private var lastThemFinish = Date.distantPast
+    /// Silence after Them's phrase that counts as "the turn ended" (internal so tests can shorten it).
+    @ObservationIgnored var assistantTurnPause: TimeInterval = 1.8
     @ObservationIgnored private var assistantDraft = ""
     @ObservationIgnored private var distillDraft = ""
 
@@ -223,6 +227,7 @@ public final class MeetingSession {
         question = ""
         answer = ""
         assistantDirty = false
+        lastThemFinish = Date.distantPast
     }
 
     // MARK: Transcription
@@ -269,6 +274,7 @@ public final class MeetingSession {
         if shouldTranslate { segment.translationState = .pending }
         segments.append(segment)
         assistantDirty = true
+        if speaker == .them { lastThemFinish = Date() }
         if shouldTranslate { translate(segment.id) }
     }
 
@@ -450,6 +456,7 @@ public final class MeetingSession {
                 meMeter.decay()
                 themLevel = themMeter.level
                 meLevel = meMeter.level
+                checkTurnBasedRefresh()
                 tick += 1
                 if tick % 10 == 0 {
                     checkInterimTranslation()
@@ -552,6 +559,16 @@ public final class MeetingSession {
                 self?.distillTask = nil
             }
         }
+    }
+
+    /// Turn-based trigger: once Them has been quiet for `assistantTurnPause` after finishing a
+    /// phrase, refresh the copilot so suggestions match the turn that just ended. The periodic
+    /// `assistantInterval` poll stays as a fallback (e.g. after "Me" speaks, or long silences).
+    func checkTurnBasedRefresh(now: Date = Date()) {
+        guard settings.assistantAuto, assistantDirty, !assistantBusy,
+              lastThemFinish > lastAssistantRun,
+              now.timeIntervalSince(lastThemFinish) >= assistantTurnPause else { return }
+        refreshAssistant()
     }
 
     func refreshAssistant() {
