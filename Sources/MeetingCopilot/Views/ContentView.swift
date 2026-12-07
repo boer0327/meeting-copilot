@@ -308,6 +308,7 @@ struct CopilotView: View {
     @State private var draft = ""
     @State private var showingContext = false
     @State private var copied = false
+    @State private var copiedSummary = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -337,12 +338,34 @@ struct CopilotView: View {
                 .help("Refresh now (⌘⇧R)")
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(session.assistantBusy || session.segments.isEmpty)
+                if session.summaryBusy { ProgressView().controlSize(.small) }
+                Button {
+                    session.summarizeMeeting()
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                }
+                .help("Summarize the meeting with decisions and action items")
+                .disabled(session.summaryBusy || session.segments.isEmpty)
             }
             .padding(12)
             Divider()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: textSize * 0.8) {
+                    if !session.postMeetingSummary.isEmpty {
+                        HStack {
+                            Label("Meeting summary", systemImage: "doc.text.magnifyingglass")
+                                .font(.subheadline).fontWeight(.semibold)
+                            Spacer()
+                            Button(action: copySummary) {
+                                Image(systemName: copiedSummary ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy the summary")
+                        }
+                        RichText(session.postMeetingSummary)
+                        Divider()
+                    }
                     if session.assistantText.isEmpty {
                         Text("Suggestions appear here a few seconds after people start talking, and refresh as the conversation moves on.")
                             .foregroundStyle(.secondary)
@@ -435,6 +458,17 @@ struct CopilotView: View {
         Task {
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
+        }
+    }
+
+    private func copySummary() {
+        guard !session.postMeetingSummary.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(session.postMeetingSummary, forType: .string)
+        copiedSummary = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            copiedSummary = false
         }
     }
 }

@@ -103,6 +103,20 @@ final class PromptsAndModelsTests: XCTestCase {
         XCTAssertEqual(empty.notes, "")
     }
 
+    func testPostMeetingSummaryPrompt() {
+        let sys = Prompts.postMeetingSummarySystem(readerLanguage: "Chinese (Simplified)")
+        XCTAssertTrue(sys.contains("in Chinese (Simplified)"))
+        XCTAssertTrue(sys.contains("**Action items:**"))
+
+        let user = Prompts.postMeetingSummaryUser(transcript: "Them: hi", qa: "")
+        XCTAssertTrue(user.contains("<transcript>\nThem: hi\n</transcript>"))
+        XCTAssertFalse(user.contains("<private_questions_during_the_meeting>"))
+
+        let withQA = Prompts.postMeetingSummaryUser(transcript: "t", qa: "Q: x\nA: y")
+        XCTAssertTrue(withQA.contains("Q: x"))
+        XCTAssertTrue(withQA.contains("<private_questions_during_the_meeting>"))
+    }
+
     func testRollupUserIncludesPreviousSummaryOnlyWhenPresent() {
         let withPrevious = Prompts.rollupUser(previous: "• Old fact", older: ["[10:00:01] Them: hi"])
         XCTAssertTrue(withPrevious.contains("<previous_summary>\n• Old fact\n</previous_summary>"))

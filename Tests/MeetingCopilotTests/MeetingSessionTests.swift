@@ -294,6 +294,36 @@ final class MeetingSessionTests: XCTestCase {
         XCTAssertFalse(transcript.contains("utterance 1"))
     }
 
+    func testPostMeetingSummaryInReaderLanguage() async {
+        let mock = MockLLMClient(steps: [
+            MockLLMClient.Step(chunks: ["You do."]),  // the private question
+            MockLLMClient.Step(chunks: ["**Summary:** Pricing was settled.\n**Action items:** • Send the contract"]),
+        ])
+        let (session, settings, _) = makeSession(client: mock)
+        settings.translateEnabled = false
+
+        // Nothing to summarize yet.
+        session.summarizeMeeting()
+        XCTAssertEqual(mock.requests.count, 0)
+
+        session.handleTranscriptEvent(.final("Let's settle on $99 per seat"), from: .them)
+        session.handleTranscriptEvent(.final("Agreed, send the contract"), from: .me)
+        session.ask("Who owns the contract?")
+        await waitUntil { !session.answerBusy && session.answer == "You do." }
+
+        session.summarizeMeeting()
+        await waitUntil { !session.summaryBusy && !session.postMeetingSummary.isEmpty }
+        XCTAssertTrue(session.postMeetingSummary.contains("Action items"))
+
+        // The summary request is in the reader language and carries transcript + private Q&A.
+        let req = mock.requests[1]
+        XCTAssertTrue(req.system.contains("in Chinese (Simplified)"))
+        XCTAssertTrue(req.blocks[0].contains("<transcript>"))
+        XCTAssertTrue(req.blocks[0].contains("Let's settle on $99 per seat"))
+        XCTAssertTrue(req.blocks[0].contains("<private_questions_during_the_meeting>"))
+        XCTAssertTrue(req.blocks[0].contains("Who owns the contract?"))
+    }
+
     func testCopilotRefreshAskContextDistillAndExport() async throws {
         let mock = MockLLMClient(steps: [
             // 1. Translation for segment 0

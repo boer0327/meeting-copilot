@@ -140,6 +140,34 @@ enum Prompts {
         """
     }
 
+    static func postMeetingSummarySystem(readerLanguage: String) -> String {
+        """
+        You write the post-meeting summary for one participant of a video meeting, based on the full \
+        transcript you receive below (on-device speech recognition, so expect minor errors). "Me" is the \
+        user, "Them" everyone else on the call.
+
+        Write the whole summary in \(readerLanguage). Use exactly this layout, skipping any section with \
+        nothing useful in it:
+        **Summary:** two or three sentences on what the meeting covered and how it went.
+        **Decisions:** concrete decisions and commitments, one per line, each starting with "• ".
+        **Action items:** concrete next steps with deadlines, one per line starting with "• "; name the \
+        owner when the transcript does.
+        **Open questions:** things still unanswered, one per line starting with "• ".
+
+        Use plain text with only those bold labels: no headings, tables, or other markdown. Keep names, \
+        numbers, and dates exact.
+        """
+    }
+
+    static func postMeetingSummaryUser(transcript: String, qa: String) -> String {
+        var text = "<transcript>\n\(transcript)\n</transcript>"
+        let trimmedQA = qa.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQA.isEmpty {
+            text += "\n\n<private_questions_during_the_meeting>\n\(trimmedQA)\n</private_questions_during_the_meeting>"
+        }
+        return text
+    }
+
     static let rollupSystem = """
         You compress the older part of a meeting transcript into a running summary for a live copilot.
         Output only the summary: dense bullet points, each starting with "• ", covering facts, numbers, \

@@ -31,6 +31,9 @@ public final class MeetingSession {
     private(set) var assistantUpdated: Date?
     /// Private Q&A during the meeting, oldest first; the last item is the one in flight, if any.
     private(set) var qaHistory: [QAExchange] = []
+    /// Post-meeting summary with action items, generated on demand in the reader language.
+    private(set) var postMeetingSummary = ""
+    private(set) var summaryBusy = false
     /// Convenience mirrors of the latest exchange, for simple bindings and tests.
     var question: String { qaHistory.last?.question ?? "" }
     var answer: String { qaHistory.last?.answer ?? "" }
@@ -58,6 +61,8 @@ public final class MeetingSession {
     @ObservationIgnored private var assistantTask: Task<Void, Never>?
     @ObservationIgnored private var askTask: Task<Void, Never>?
     @ObservationIgnored private var distillTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryDraft = ""
     /// Interim translation state: the volatile text the last interim run translated, and when.
     @ObservationIgnored private var interimTask: Task<Void, Never>?
     @ObservationIgnored private var lastInterimSource = ""
@@ -227,12 +232,14 @@ public final class MeetingSession {
         assistantTask?.cancel(); assistantTask = nil
         askTask?.cancel(); askTask = nil
         rollupTask?.cancel(); rollupTask = nil
+        summaryTask?.cancel(); summaryTask = nil
         consumeTasks.forEach { $0.cancel() }
         consumeTasks = []
         meterLoop?.cancel(); meterLoop = nil
         resetInterimTranslation()
         assistantBusy = false
         answerBusy = false
+        summaryBusy = false
         segments = []
         transcriptBlocks = []
         rollingSummary = ""
@@ -242,6 +249,8 @@ public final class MeetingSession {
         assistantSections = ("", "", "")
         assistantUpdated = nil
         qaHistory = []
+        postMeetingSummary = ""
+        summaryDraft = ""
         assistantDirty = false
         lastThemFinish = Date.distantPast
     }
@@ -729,6 +738,62 @@ public final class MeetingSession {
             await group.next()
             group.cancelAll()
         }
+    }
+
+    // MARK: Post-meeting summary
+
+    /// Generates the post-meeting summary and action items in the reader language. On demand,
+    /// once the meeting is over (or during a long pause); works on whatever has been transcribed.
+    func summarizeMeeting() {
+        guard !summaryBusy, !segments.isEmpty else { return }
+        summaryBusy = true
+        postMeetingSummary = ""
+        summaryDraft = ""
+        let client = makeClient()
+        let request = LLMRequest(
+            model: settings.activeAssistantModel,
+            system: Prompts.postMeetingSummarySystem(readerLanguage: settings.readerLanguage.name),
+            blocks: [Prompts.postMeetingSummaryUser(transcript: summaryTranscript(), qa: summaryQA())],
+            cacheBreakpoint: nil,
+            effort: "medium",
+            maxTokens: 2048)
+
+        summaryTask?.cancel()
+        summaryTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await client.stream(request) { text in
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.summaryDraft += text
+                        self.postMeetingSummary = self.summaryDraft
+                    }
+                }
+                if result.refused, let self {
+                    self.postMeetingSummary = "(The provider declined to summarize this meeting.)"
+                }
+            } catch {
+                if !(self?.isCancellation(error) ?? false) { self?.errorMessage = error.localizedDescription }
+            }
+            if !Task.isCancelled {
+                self?.summaryBusy = false
+                self?.summaryTask = nil
+            }
+        }
+    }
+
+    private func summaryTranscript() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        var text = ""
+        for segment in segments {
+            text += "[\(formatter.string(from: segment.time))] \(segment.speaker.label): \(segment.text)\n"
+            if !segment.translation.isEmpty { text += "  (\(segment.translation))\n" }
+        }
+        return text
+    }
+
+    private func summaryQA() -> String {
+        qaHistory.map { "Q: \($0.question)\nA: \($0.answer)" }.joined(separator: "\n")
     }
 
     // MARK: Export
