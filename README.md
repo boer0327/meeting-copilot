@@ -57,8 +57,22 @@ No bot joins your call, and **audio never leaves your Mac**. Only transcribed te
 
 ## Build & Run
 
+### Option 1: Download from Releases
+
+Download the latest `Meeting-Copilot-<version>-arm64.dmg` from the [GitHub Releases](../../releases) page and drag **Meeting Copilot.app** to **Applications**.
+
+*(If a release is ad-hoc signed and macOS flags it on first launch from the internet, run `xattr -cr "/Applications/Meeting Copilot.app"` once.)*
+
+### Option 2: Build from Source
+
 ```bash
 scripts/build_app.sh --run
+```
+
+To package a `.dmg` installer locally (`dist/Meeting-Copilot-<version>-arm64.dmg`):
+
+```bash
+scripts/build_dmg.sh
 ```
 
 This builds a release `arm64` binary, packages `build/Meeting Copilot.app`, signs it with your local `Apple Development` / `Developer ID` identity if available and non-revoked (falling back to ad-hoc signing otherwise), and opens the app.
@@ -140,7 +154,12 @@ To run `LocalLLMIntegrationTests` against a live local or remote OpenAI-compatib
 ```text
 ├── Package.swift
 ├── Resources/Info.plist
-├── scripts/build_app.sh
+├── .github/
+│   ├── release.yml               # Release notes categories
+│   └── workflows/release.yml     # Tag-triggered macOS DMG build & GitHub Release
+├── scripts/
+│   ├── build_app.sh              # Builds & signs Meeting Copilot.app
+│   └── build_dmg.sh              # Packages drag-to-Applications .dmg + .sha256
 ├── Sources/
 │   ├── MeetingCopilotApp/        # @main SwiftUI App entry point
 │   └── MeetingCopilot/           # MeetingCopilotCore library

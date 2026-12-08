@@ -1,0 +1,155 @@
+name: Release DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Required when run manually."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release macOS DMG
+    # Requires an Apple Silicon runner with Xcode 26+ / macOS 26 SDK.
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode 26+ SDK
+        run: |
+          if ! xcrun --show-sdk-version | grep -Eq '^(2[6-9]|[3-9][0-9])\.'; then
+            LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [[ -n "$LATEST_XCODE" ]]; then
+              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Import Developer ID certificate (optional)
+        id: signing
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -n "$P12_BASE64" && -n "$P12_PASSWORD" ]]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/ci-signing.keychain-db"
+            KEYCHAIN_PASS=$(openssl rand -hex 16)
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+
+            echo "$P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+            echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "signed_developer_id=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "signed_developer_id=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & package DMG
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          APP_BUILD: ${{ github.run_number }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          scripts/build_dmg.sh "$VERSION"
+          DMG_PATH=$(ls dist/*.dmg | head -n 1)
+          echo "DMG_PATH=$DMG_PATH" >> "$GITHUB_ENV"
+          echo "SHA256=$(awk '{print $1}' "${DMG_PATH}.sha256")" >> "$GITHUB_ENV"
+
+      - name: Notarize & staple DMG (optional)
+        if: steps.signing.outputs.signed_developer_id == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            codesign --force --sign "${{ steps.signing.outputs.identity }}" --timestamp "$DMG_PATH"
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+            (cd dist && DMG_NAME=$(basename "$DMG_PATH") && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+            echo "SHA256=$(awk '{print $1}' "${DMG_PATH}.sha256")" >> "$GITHUB_ENV"
+            echo "NOTARIZED=true" >> "$GITHUB_ENV"
+          else
+            echo "Notarization secrets not configured; skipping notarization."
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          GENERATED_NOTES=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$RELEASE_TAG" \
+            --jq '.body' 2>/dev/null || true)
+
+          if [[ -z "$GENERATED_NOTES" ]]; then
+            TARGET_REF=$(git rev-parse --verify -q "$RELEASE_TAG" >/dev/null && echo "$RELEASE_TAG" || echo "HEAD")
+            PREV_TAG=$(git describe --tags --abbrev=0 "${TARGET_REF}^" 2>/dev/null || true)
+            if [[ -n "$PREV_TAG" ]]; then
+              GENERATED_NOTES=$(git log --pretty=format:"- %s (%h)" "${PREV_TAG}..${TARGET_REF}")
+            else
+              GENERATED_NOTES=$(git log --pretty=format:"- %s (%h)" -n 20 "$TARGET_REF")
+            fi
+          fi
+
+          {
+            echo "## Installation (macOS 26+, Apple Silicon)"
+            echo ""
+            echo "1. Download \`$(basename "$DMG_PATH")\` below and drag **Meeting Copilot.app** into **Applications**."
+            if [[ "${NOTARIZED:-false}" != "true" ]]; then
+              echo "2. This build is ad-hoc signed. If macOS says the app cannot be verified on first launch, run:"
+              echo '   ```bash'
+              echo '   xattr -cr "/Applications/Meeting Copilot.app"'
+              echo '   ```'
+            fi
+            echo ""
+            echo "**SHA-256:** \`$SHA256\`"
+            echo ""
+            if [[ -n "$GENERATED_NOTES" ]]; then
+              echo "$GENERATED_NOTES"
+            fi
+          } > "$NOTES_FILE"
+
+          PRERELEASE_FLAG=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$DMG_PATH" "${DMG_PATH}.sha256" --clobber
+            gh release edit "$RELEASE_TAG" --title "Meeting Copilot ${RELEASE_TAG}" --notes-file "$NOTES_FILE" "${PRERELEASE_FLAG[@]}"
+          else
+            gh release create "$RELEASE_TAG" "$DMG_PATH" "${DMG_PATH}.sha256" \
+              --title "Meeting Copilot ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE" \
+              "${PRERELEASE_FLAG[@]}"
+          fi
